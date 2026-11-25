@@ -1,5 +1,7 @@
 # cc-minion
 
+English | [繁體中文](README_zh.md)
+
 Let Claude run commands (including as root) on servers you set up on the fly: one small
 static binary, no install, nothing saved, encrypted.
 
