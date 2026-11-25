@@ -14,11 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use policy::{Audit, Deny};
 use proto::e2e::{self, Frame, Keypair};
+use proto::setup::Join;
 use serde_json::json;
 use proto::{AgentToHub, Hello, HostInfo, HubToAgent, Request, Response, Stream};
 use serde_json::Value;
@@ -29,18 +30,16 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
 #[derive(Parser)]
-#[command(version, about = "minion agent: run on a server, connects out to a minion hub")]
+#[command(
+    version,
+    about = "minion agent: run on a server, connects out to a minion hub",
+    after_help = "Usage: sudo ./minion-agent <join code printed by `minion init`>"
+)]
 struct Args {
-    /// Hub URL, e.g. wss://hub.example.com:8443
-    #[arg(long, env = "MINION_HUB")]
-    hub: String,
-    /// Agent enrollment token configured on the hub.
-    #[arg(long, env = "MINION_AGENT_TOKEN", hide_env_values = true)]
-    token: String,
-    /// Client public key allowed to run commands (from `minion key`). Repeatable,
-    /// or comma-separated in MINION_ALLOW.
-    #[arg(long = "allow", env = "MINION_ALLOW", value_delimiter = ',', required = true)]
-    allow: Vec<String>,
+    /// Join code (mj1_...) from `minion init` / `minion join-code`. Several codes (from
+    /// different clients of the same hub) can be given to allow each of those clients.
+    #[arg(env = "MINION_JOIN", value_delimiter = ',', required = true)]
+    join: Vec<String>,
     /// Name this host registers under (default: system hostname).
     #[arg(long, env = "MINION_NAME")]
     name: Option<String>,
@@ -69,7 +68,10 @@ struct Args {
 
 struct Ctx {
     key: Keypair,
-    allowed: Vec<Vec<u8>>,
+    hub_url: String,
+    hub_key: Vec<u8>,
+    agent_token: String,
+    allowed: Vec<e2e::AllowedClient>,
     deny: Deny,
     audit: Audit,
 }
@@ -80,6 +82,8 @@ enum Inbound {
     Closed,
 }
 
+/// Messages to the hub, encrypted by the session loop.
+type Out = AgentToHub;
 type Chans = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Inbound>>>>;
 
 static SESSION_OK: AtomicBool = AtomicBool::new(false);
@@ -94,12 +98,8 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
 
-    let allowed = args
-        .allow
-        .iter()
-        .map(|k| e2e::parse_pubkey(k))
-        .collect::<Result<Vec<_>>>()
-        .context("--allow")?;
+    let joins = args.join.iter().map(|j| Join::decode(j)).collect::<Result<Vec<_>>>()?;
+    proto::setup::ensure_same_hub(&joins)?;
     let key_path = match &args.key {
         Some(p) => p.clone(),
         None => proto::config_dir()?.join("agent.key"),
@@ -111,11 +111,18 @@ async fn main() -> Result<()> {
     let mut info = host_info();
     info.pubkey = key.public_b64();
     let name = args.name.clone().unwrap_or_else(|| info.hostname.clone());
+    let mut allowed = Vec::new();
+    for j in &joins {
+        let secret = proto::setup::parse_secret(&j.secret)?;
+        allowed.push(e2e::AllowedClient { public: e2e::parse_pubkey(&j.client)?, psk: proto::setup::psk(&secret) });
+        info.proofs.push(proto::setup::enrollment_proof(&secret, &name, &key.public));
+    }
+    let hub_url = joins[0].hub.clone();
     if info.uid != 0 {
         warn!("not running as root (uid {}): commands will run without root privileges", info.uid);
     }
-    info!(%name, hub = %args.hub, allowed_clients = allowed.len(), "minion-agent {} starting", proto::VERSION);
-    info!("agent public key: {}  (pin on the client: minion trust {name} {})", info.pubkey, info.pubkey);
+    info!(%name, hub = %hub_url, allowed_clients = allowed.len(), "minion-agent {} starting", proto::VERSION);
+    info!("agent public key: {}", info.pubkey);
 
     let deny = Deny::new(!args.no_default_deny, &args.deny)?;
     let audit = if args.no_audit {
@@ -129,9 +136,17 @@ async fn main() -> Result<()> {
         Audit::open(&p)?
     };
     info!("deny rules: {}", deny.len());
-    audit.log(json!({"event": "start", "name": name, "hub": args.hub, "uid": info.uid, "version": proto::VERSION}));
+    audit.log(json!({"event": "start", "name": name, "hub": hub_url, "uid": info.uid, "version": proto::VERSION}));
 
-    let ctx = Arc::new(Ctx { key, allowed, deny, audit });
+    let ctx = Arc::new(Ctx {
+        key,
+        hub_key: e2e::parse_pubkey(&joins[0].hub_key)?,
+        agent_token: joins[0].agent_token.clone(),
+        hub_url,
+        allowed,
+        deny,
+        audit,
+    });
     let mut backoff = Duration::from_secs(1);
     loop {
         tokio::select! {
@@ -158,10 +173,11 @@ async fn main() -> Result<()> {
 }
 
 async fn session(args: &Args, name: &str, info: &HostInfo, ctx: &Arc<Ctx>) -> Result<()> {
-    let mut ws = proto::ws::connect(&args.hub, args.ca.as_deref()).await?;
-    let hub_version = proto::ws::handshake(
+    let mut ws = proto::ws::connect(&ctx.hub_url, args.ca.as_deref()).await?;
+    let (hub_version, mut ltx, mut lrx) = proto::ws::handshake(
         &mut ws,
-        &Hello::Agent { token: args.token.clone(), name: name.into(), info: info.clone() },
+        &ctx.hub_key,
+        &Hello::Agent { token: ctx.agent_token.clone(), name: name.into(), info: info.clone() },
     )
     .await?;
     SESSION_OK.store(true, Ordering::Relaxed);
@@ -170,7 +186,7 @@ async fn session(args: &Args, name: &str, info: &HostInfo, ctx: &Arc<Ctx>) -> Re
     let (mut sink, mut stream) = ws.split();
     // Bounded: a command producing output faster than the link can carry is slowed
     // down through its pipe instead of buffering unboundedly in memory.
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<Out>(256);
     let chans: Chans = Arc::default();
     let mut ping = tokio::time::interval(Duration::from_secs(proto::PING_INTERVAL_SECS));
     let idle = Duration::from_secs(proto::IDLE_TIMEOUT_SECS);
@@ -178,12 +194,12 @@ async fn session(args: &Args, name: &str, info: &HostInfo, ctx: &Arc<Ctx>) -> Re
 
     loop {
         tokio::select! {
-            Some(m) = out_rx.recv() => sink.send(m).await?,
+            Some(m) = out_rx.recv() => sink.send(ltx.encode(&m)).await?,
             inc = stream.next() => {
                 let m = inc.ok_or_else(|| anyhow!("hub closed the connection"))??;
                 last_seen = Instant::now();
                 if let Message::Close(_) = m { return Ok(()); }
-                let Some(msg) = proto::ws::decode::<HubToAgent>(&m)? else { continue };
+                let Some(msg) = lrx.decode::<HubToAgent>(&m)? else { continue };
                 route(msg, &out_tx, &chans, ctx);
             }
             _ = ping.tick() => {
@@ -196,7 +212,7 @@ async fn session(args: &Args, name: &str, info: &HostInfo, ctx: &Arc<Ctx>) -> Re
     // commands notice the link is gone but keep running to completion.
 }
 
-fn route(msg: HubToAgent, out: &mpsc::Sender<Message>, chans: &Chans, ctx: &Arc<Ctx>) {
+fn route(msg: HubToAgent, out: &mpsc::Sender<Out>, chans: &Chans, ctx: &Arc<Ctx>) {
     match msg {
         HubToAgent::FromClient { chan, payload } => {
             let mut map = chans.lock().unwrap();
@@ -206,7 +222,7 @@ fn route(msg: HubToAgent, out: &mpsc::Sender<Message>, chans: &Chans, ctx: &Arc<
                 tokio::spawn(async move {
                     channel(chan, rx, &out, &ctx).await;
                     chans.lock().unwrap().remove(&chan);
-                    let _ = out.send(proto::ws::encode(&AgentToHub::Close { chan })).await;
+                    let _ = out.send(AgentToHub::Close { chan }).await;
                 });
                 tx
             });
@@ -220,15 +236,15 @@ fn route(msg: HubToAgent, out: &mpsc::Sender<Message>, chans: &Chans, ctx: &Arc<
     }
 }
 
-async fn send_frame(out: &mpsc::Sender<Message>, chan: u64, f: Frame) {
+async fn send_frame(out: &mpsc::Sender<Out>, chan: u64, f: Frame) {
     // If the hub link is gone the frame is dropped; any command keeps running.
     let _ = out
-        .send(proto::ws::encode(&AgentToHub::ToClient { chan, payload: f.to_value() }))
+        .send(AgentToHub::ToClient { chan, payload: f.to_value() })
         .await;
 }
 
 /// One encrypted channel: handshake, then a single command.
-async fn channel(chan: u64, mut rx: mpsc::UnboundedReceiver<Inbound>, out: &mpsc::Sender<Message>, ctx: &Ctx) {
+async fn channel(chan: u64, mut rx: mpsc::UnboundedReceiver<Inbound>, out: &mpsc::Sender<Out>, ctx: &Ctx) {
     let Some(Inbound::Frame(first)) = rx.recv().await else { return };
     let (mut sess, client) = match e2e::respond(&ctx.key, first, &ctx.allowed) {
         Ok((s, client, reply)) => {
@@ -488,5 +504,6 @@ fn host_info() -> HostInfo {
         uid: unsafe { libc::geteuid() },
         agent_version: proto::VERSION.into(),
         pubkey: String::new(),
+        proofs: Vec::new(),
     }
 }

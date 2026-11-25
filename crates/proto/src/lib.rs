@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod e2e;
+pub mod link;
+pub mod setup;
 pub mod ws;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,9 +50,12 @@ pub struct HostInfo {
     pub arch: String,
     pub uid: u32,
     pub agent_version: String,
-    /// Agent's Noise static public key (base64). Reported via the hub, so clients
-    /// trust it on first use and pin it (see `minion trust`).
+    /// Agent's Noise static public key (base64).
     pub pubkey: String,
+    /// Enrollment proofs (see `setup::enrollment_proof`), one per join code the agent was
+    /// started with. Lets a client pin `pubkey` on first contact without trusting the hub.
+    #[serde(default)]
+    pub proofs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

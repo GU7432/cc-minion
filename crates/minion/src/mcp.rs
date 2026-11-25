@@ -32,6 +32,7 @@ pub async fn serve(conf: Result<Conf>) -> Result<()> {
     let conf = Arc::new(conf.map_err(|e| format!("{e:#}")));
     let out = Arc::new(Mutex::new(tokio::io::stdout()));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut tasks = tokio::task::JoinSet::new();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -51,14 +52,17 @@ pub async fn serve(conf: Result<Conf>) -> Result<()> {
         };
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         let (conf, out) = (conf.clone(), out.clone());
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let reply = match handle(&method, params, &conf).await {
                 Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                 Err((code, message)) => json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}),
             };
             write(&out, reply).await;
         });
+        while tasks.try_join_next().is_some() {} // reap finished calls
     }
+    // stdin closed: answer what is still in flight before exiting.
+    while tasks.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -324,7 +328,7 @@ async fn call(name: &str, args: &Value, conf: &Conf) -> Result<String> {
                     "{}: {} {} (hostname {}, uid {}{}, agent {}, connected {}s, key {})\n",
                     h.name, h.info.os, h.info.arch, h.info.hostname, h.info.uid,
                     if h.info.uid == 0 { " = root" } else { "" },
-                    h.info.agent_version, h.connected_secs, known.status(h)
+                    h.info.agent_version, h.connected_secs, known.status(h, &conf.secret)
                 );
             }
             Ok(out)

@@ -1,9 +1,8 @@
 //! minion: client for a minion hub. CLI, plus an MCP server mode for Claude Code.
 //!
-//! Settings come from flags, then env vars, then `~/.config/minion/config`
-//! (lines of `key = value`, keys: hub, token, ca).
-//! Also in that directory: `client.key` (this client's private key, auto-created) and
-//! `known_hosts` (pinned agent public keys, `name pubkey` per line).
+//! Set up once with `minion init <hub address> <invite>`, which writes
+//! `~/.config/minion/config`. Also in that directory: `client.key` (this client's private
+//! key) and `known_hosts` (pinned agent public keys, `name pubkey` per line).
 
 mod client;
 mod mcp;
@@ -25,13 +24,7 @@ const EXIT_MINION: u8 = 255;
 #[derive(Parser)]
 #[command(version, about = "Run commands on remote hosts through a minion hub")]
 struct Cli {
-    /// Hub URL, e.g. wss://hub.example.com:8443
-    #[arg(long, env = "MINION_HUB", global = true)]
-    hub: Option<String>,
-    /// Client token configured on the hub.
-    #[arg(long, env = "MINION_CLIENT_TOKEN", hide_env_values = true, global = true)]
-    token: Option<String>,
-    /// Extra CA certificate (PEM) to trust for the hub.
+    /// Extra CA certificate (PEM) to trust, only for a hub using TLS with a private CA.
     #[arg(long, env = "MINION_CA", global = true)]
     ca: Option<String>,
     #[command(subcommand)]
@@ -63,18 +56,21 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Save hub address and client token (as printed by minion-hub) to the config file,
-    /// create this client's key and check the connection.
+    /// Set up this machine with the line printed by minion-hub; prints the command
+    /// for starting agents.
     Init {
-        /// Hub address, e.g. 203.0.113.5:8443 or ws://hub.example.com:8443
+        /// Hub address, e.g. 203.0.113.5:8443 (or a ws:// / wss:// URL)
         hub: String,
-        token: String,
+        /// Invite printed by minion-hub (mi1_...)
+        invite: String,
     },
+    /// Print the command for starting an agent on a server again.
+    JoinCode,
     /// Run as an MCP server on stdio (for Claude Code: `claude mcp add minion -- minion mcp`).
     Mcp,
-    /// Print this client's public key (pass it to `minion-agent --allow`).
+    /// Print this client's public key.
     Key,
-    /// Pin a host's public key (as printed by minion-agent at startup).
+    /// Pin a host's public key by hand (as printed by minion-agent at startup).
     Trust { host: String, pubkey: String },
     /// Remove a host's pinned key (after the agent's key legitimately changed).
     Forget { host: String },
@@ -93,7 +89,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<u8> {
-    let conf = || Conf::load(cli.hub.clone(), cli.token.clone(), cli.ca.clone());
+    let conf = || Conf::load(cli.ca.clone());
     match cli.cmd {
         Cmd::Key => {
             println!("{}", client::client_key()?.public_b64());
@@ -116,28 +112,31 @@ async fn run(cli: Cli) -> Result<u8> {
             eprintln!("forgot {host}");
             Ok(0)
         }
-        Cmd::Init { ref hub, ref token } => {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let hub = proto::normalize_hub_url(hub);
-            let dir = proto::config_dir()?;
-            std::fs::create_dir_all(&dir)?;
-            let path = dir.join("config");
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            writeln!(f, "hub = {hub}\ntoken = {}", token.trim())?;
-            eprintln!("wrote {}", path.display());
-            let key = client::client_key()?.public_b64();
-            let conf = Conf::load(None, None, cli.ca.clone())?;
-            match Client::connect(&conf).await {
-                Ok(mut c) => eprintln!("hub reachable, {} host(s) connected", c.hosts().await?.len()),
+        Cmd::Init { ref hub, ref invite } => {
+            let inv = proto::setup::Invite::decode(invite)?;
+            let secret = match Conf::existing_secret() {
+                Some(s) => s, // keep: agents set up earlier rely on it
+                None => proto::setup::new_secret(),
+            };
+            let c = Conf {
+                hub: proto::normalize_hub_url(hub),
+                hub_key: e2e::parse_pubkey(&inv.hub_key)?,
+                token: inv.client_token,
+                agent_token: inv.agent_token,
+                secret: proto::setup::parse_secret(&secret)?,
+                ca: cli.ca.clone(),
+            };
+            c.save()?;
+            eprintln!("saved {}", Conf::path()?.display());
+            match Client::connect(&c).await {
+                Ok(mut cl) => eprintln!("hub OK ({} host(s) connected)", cl.hosts().await?.len()),
                 Err(e) => eprintln!("warning: could not reach the hub yet: {e:#}"),
             }
-            println!("\nStart agents with:  --allow {key}");
+            print_agent_command(&c)?;
+            Ok(0)
+        }
+        Cmd::JoinCode => {
+            print_agent_command(&conf()?)?;
             Ok(0)
         }
         Cmd::Mcp => {
@@ -146,14 +145,15 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(0)
         }
         Cmd::Hosts { json } => {
-            let hosts = Client::connect(&conf()?).await?.hosts().await?;
+            let c = conf()?;
+            let hosts = Client::connect(&c).await?.hosts().await?;
             let known = KnownHosts::load()?;
             if json {
                 let v: Vec<Value> = hosts
                     .iter()
                     .map(|h| {
                         let mut v = serde_json::to_value(h).unwrap();
-                        v["key_status"] = known.status(h).into();
+                        v["key_status"] = known.status(h, &c.secret).into();
                         v
                     })
                     .collect();
@@ -166,7 +166,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     "NAME", "ADDR", "ARCH", "UID", "UPTIME", "KEY"
                 );
                 for h in &hosts {
-                    let key = format!("{} {}", e2e::fingerprint(&h.info.pubkey), known.status(h));
+                    let key = format!("{} {}", e2e::fingerprint(&h.info.pubkey), known.status(h, &c.secret));
                     println!(
                         "{:<16} {:<22} {:<8} {:<5} {:<8} {:<22} {}",
                         h.name, h.remote_addr, h.info.arch, h.info.uid,
@@ -208,6 +208,15 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(out.status())
         }
     }
+}
+
+fn print_agent_command(c: &Conf) -> Result<()> {
+    println!(
+        "\nOn each server, copy minion-agent over and run:\n\n    sudo ./minion-agent {}\n\n\
+         (Keep this line private: it lets an agent accept this client. `minion join-code` shows it again.)",
+        c.join_code()?
+    );
+    Ok(())
 }
 
 fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {

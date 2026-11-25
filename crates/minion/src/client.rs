@@ -6,21 +6,32 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use proto::e2e::{self, Initiator, Keypair, Session};
+use proto::link::{LinkRx, LinkTx};
+use proto::setup::verify_enrollment;
 use proto::{ClientToHub, Hello, HostEntry, HubToClient, Request, Response, Stream};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+/// Client settings, written by `minion init` to `~/.config/minion/config`.
 #[derive(Clone)]
 pub struct Conf {
     pub hub: String,
+    pub hub_key: Vec<u8>,
     pub token: String,
+    /// Kept so `minion join-code` can build join codes for agents.
+    pub agent_token: String,
+    /// Enrollment secret shared with this client's agents (see `proto::setup`).
+    pub secret: [u8; 32],
     pub ca: Option<String>,
 }
 
 impl Conf {
-    /// Flags/env values win over `~/.config/minion/config`.
-    pub fn load(hub: Option<String>, token: Option<String>, ca: Option<String>) -> Result<Self> {
-        let path = proto::config_dir()?.join("config");
+    pub fn path() -> Result<PathBuf> {
+        Ok(proto::config_dir()?.join("config"))
+    }
+
+    fn read_file() -> Result<BTreeMap<String, String>> {
+        let path = Self::path()?;
         let mut file = BTreeMap::new();
         if let Ok(text) = std::fs::read_to_string(&path) {
             for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -30,13 +41,66 @@ impl Conf {
                 file.insert(k.trim().to_string(), v.trim().to_string());
             }
         }
-        let pick = |flag: Option<String>, key: &str| flag.or_else(|| file.get(key).cloned());
+        Ok(file)
+    }
+
+    /// `ca` (from --ca / MINION_CA) overrides the file.
+    pub fn load(ca: Option<String>) -> Result<Self> {
+        let f = Self::read_file()?;
+        let get = |k: &str| {
+            f.get(k).cloned().ok_or_else(|| {
+                anyhow!("minion is not set up (no '{k}' in its config): run `minion init <hub address> <invite>` with the invite printed by minion-hub")
+            })
+        };
         Ok(Conf {
-            hub: pick(hub, "hub").context("no hub URL: use --hub, MINION_HUB or ~/.config/minion/config")?,
-            token: pick(token, "token")
-                .context("no token: use --token, MINION_CLIENT_TOKEN or ~/.config/minion/config")?,
-            ca: pick(ca, "ca"),
+            hub: get("hub")?,
+            hub_key: e2e::parse_pubkey(&get("hub_key")?)?,
+            token: get("token")?,
+            agent_token: get("agent_token")?,
+            secret: proto::setup::parse_secret(&get("secret")?)?,
+            ca: ca.or_else(|| f.get("ca").cloned()),
         })
+    }
+
+    /// The enrollment secret already in the config file, if any: re-running `minion init`
+    /// must keep it, or every agent set up before would stop accepting this client.
+    pub fn existing_secret() -> Option<String> {
+        Self::read_file().ok()?.get("secret").cloned()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = Self::path()?;
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = path.with_extension("tmp");
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        writeln!(f, "# written by `minion init`; keep private (contains the enrollment secret)")?;
+        writeln!(f, "hub = {}", self.hub)?;
+        writeln!(f, "hub_key = {}", proto::b64enc(&self.hub_key))?;
+        writeln!(f, "token = {}", self.token)?;
+        writeln!(f, "agent_token = {}", self.agent_token)?;
+        writeln!(f, "secret = {}", proto::b64enc(&self.secret))?;
+        if let Some(ca) = &self.ca {
+            writeln!(f, "ca = {ca}")?;
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Join code that lets an agent accept this client.
+    pub fn join_code(&self) -> Result<String> {
+        Ok(proto::setup::Join {
+            hub: self.hub.clone(),
+            hub_key: proto::b64enc(&self.hub_key),
+            agent_token: self.agent_token.clone(),
+            client: client_key()?.public_b64(),
+            secret: proto::b64enc(&self.secret),
+        }
+        .encode())
     }
 }
 
@@ -81,12 +145,17 @@ impl KnownHosts {
         Ok(())
     }
 
-    /// "pinned", "new" or "MISMATCH" for a host reported by the hub.
-    pub fn status(&self, h: &HostEntry) -> &'static str {
+    /// Key status of a host reported by the hub: "pinned", "new" (verified by enrollment
+    /// proof, pinned on first use), "unverified" (no valid proof) or "MISMATCH".
+    pub fn status(&self, h: &HostEntry, secret: &[u8; 32]) -> &'static str {
         match self.map.get(&h.name) {
             Some(k) if *k == h.info.pubkey => "pinned",
             Some(_) => "MISMATCH",
-            None => "new",
+            None => {
+                let ok = e2e::parse_pubkey(&h.info.pubkey)
+                    .is_ok_and(|k| verify_enrollment(secret, &h.name, &k, &h.info.proofs));
+                if ok { "new" } else { "unverified" }
+            }
         }
     }
 }
@@ -123,19 +192,23 @@ impl Outcome {
 
 pub struct Client {
     ws: proto::ws::Ws,
+    tx: LinkTx,
+    rx: LinkRx,
+    secret: [u8; 32],
 }
 
 impl Client {
     pub async fn connect(conf: &Conf) -> Result<Self> {
         let mut ws = proto::ws::connect(&conf.hub, conf.ca.as_deref()).await?;
-        proto::ws::handshake(&mut ws, &Hello::Client { token: conf.token.clone() }).await?;
-        Ok(Self { ws })
+        let (_, tx, rx) =
+            proto::ws::handshake(&mut ws, &conf.hub_key, &Hello::Client { token: conf.token.clone() }).await?;
+        Ok(Self { ws, tx, rx, secret: conf.secret })
     }
 
     pub async fn hosts(&mut self) -> Result<Vec<HostEntry>> {
-        self.ws.send(proto::ws::encode(&ClientToHub::ListHosts { req: 1 })).await?;
+        self.ws.send(self.tx.encode(&ClientToHub::ListHosts { req: 1 })).await?;
         while let Some(m) = self.ws.next().await {
-            if let Some(HubToClient::Hosts { hosts, .. }) = proto::ws::decode(&m?)? {
+            if let Some(HubToClient::Hosts { hosts, .. }) = self.rx.decode(&m?)? {
                 return Ok(hosts);
             }
         }
@@ -151,23 +224,31 @@ impl Client {
             .find(|h| h.name == host)
             .ok_or_else(|| anyhow!("host '{host}' is not connected"))?;
         let mut kh = KnownHosts::load()?;
+        let reported = e2e::parse_pubkey(&entry.info.pubkey).context("hub reported a malformed key")?;
+        let enrolled = verify_enrollment(&self.secret, host, &reported, &entry.info.proofs);
         match kh.map.get(host) {
             Some(k) if *k == entry.info.pubkey => {}
             Some(k) => bail!(
-                "host key for '{host}' CHANGED.\n  pinned:   {k}\n  reported: {}\n\
-                 Either the agent's key file was replaced, or someone (the hub?) is impersonating it.\n\
+                "host key for '{host}' CHANGED.\n  pinned:   {k}\n  reported: {}\n{}\
                  If the change is expected: minion forget {host}",
-                entry.info.pubkey
+                entry.info.pubkey,
+                if enrolled {
+                    "The new key carries a valid proof from your join code, so this is most likely \
+                     the agent having been reinstalled or its key file replaced.\n"
+                } else {
+                    "The new key has NO valid proof from your join code: treat this as an \
+                     impersonation attempt unless you know why.\n"
+                }
             ),
-            None => {
-                e2e::parse_pubkey(&entry.info.pubkey).context("hub reported a malformed key")?;
+            None if enrolled => {
                 kh.map.insert(host.to_string(), entry.info.pubkey.clone());
                 kh.save()?;
-                eprintln!(
-                    "minion: pinned new host key for '{host}': {} (compare with the agent's startup log)",
-                    entry.info.pubkey
-                );
             }
+            None => bail!(
+                "host '{host}' was not started with this client's join code (no valid enrollment \
+                 proof), so its identity can't be verified. Start it with the code from \
+                 `minion join-code`, or if you trust it anyway: minion trust {host} <key from the agent's log>"
+            ),
         }
         e2e::parse_pubkey(&kh.map[host])
     }
@@ -187,19 +268,20 @@ impl Client {
         let agent_pub = self.host_key(host).await?;
         let ws = &mut self.ws;
 
-        let (ini, m1) = Initiator::start(&client_key()?, &agent_pub)?;
-        ws.send(proto::ws::encode(&to_agent(host, CHAN, m1.to_value()))).await?;
+        let (tx, rx) = (&mut self.tx, &mut self.rx);
+        let (ini, m1) = Initiator::start(&client_key()?, &agent_pub, &proto::setup::psk(&self.secret))?;
+        ws.send(tx.encode(&to_agent(host, CHAN, m1.to_value()))).await?;
         let mut sess: Session = loop {
             let m = ws.next().await.ok_or_else(|| anyhow!("hub closed the connection"))??;
-            match proto::ws::decode::<HubToClient>(&m)? {
+            match rx.decode::<HubToClient>(&m)? {
                 Some(HubToClient::FromAgent { payload, .. }) => break ini.finish(payload)?,
                 Some(HubToClient::Closed { reason, .. }) => bail!("{reason}"),
                 _ => {}
             }
         };
-        async fn send(ws: &mut proto::ws::Ws, sess: &mut Session, host: &str, r: &Request) -> Result<()> {
+        async fn send(ws: &mut proto::ws::Ws, tx: &mut LinkTx, sess: &mut Session, host: &str, r: &Request) -> Result<()> {
             let f = sess.seal(r)?;
-            ws.send(proto::ws::encode(&to_agent(host, CHAN, f.to_value()))).await?;
+            ws.send(tx.encode(&to_agent(host, CHAN, f.to_value()))).await?;
             Ok(())
         }
         let req = Request::Exec {
@@ -208,7 +290,7 @@ impl Client {
             cwd: opts.cwd,
             stdin: stdin.is_some(),
         };
-        send(ws, &mut sess, host, &req).await?;
+        send(ws, tx, &mut sess, host, &req).await?;
 
         let mut cancel_open = true;
         loop {
@@ -219,18 +301,18 @@ impl Client {
                         Some(d) => Request::Stdin { data_b64: proto::b64enc(&d) },
                         None => { stdin = None; Request::StdinEnd }
                     };
-                    send(ws, &mut sess, host, &r).await?;
+                    send(ws, tx, &mut sess, host, &r).await?;
                     continue;
                 }
                 c = cancel.recv(), if cancel_open => {
                     match c {
-                        Some(()) => send(ws, &mut sess, host, &Request::Cancel).await?,
+                        Some(()) => send(ws, tx, &mut sess, host, &Request::Cancel).await?,
                         None => cancel_open = false,
                     }
                     continue;
                 }
             };
-            let Some(msg) = proto::ws::decode::<HubToClient>(&m)? else { continue };
+            let Some(msg) = rx.decode::<HubToClient>(&m)? else { continue };
             match msg {
                 HubToClient::FromAgent { payload, .. } => match sess.open::<Response>(payload)? {
                     Response::Started { .. } => {}

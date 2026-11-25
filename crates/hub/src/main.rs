@@ -21,6 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::WebSocketStream;
+use proto::link::{LinkRx, LinkTx};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
@@ -60,6 +61,9 @@ struct Args {
 #[derive(Default, proto::serde::Serialize, proto::serde::Deserialize)]
 #[serde(crate = "proto::serde")]
 struct HubFile {
+    /// Hub's private key (base64); its public half is in every invite / join code.
+    #[serde(default)]
+    hub_key: String,
     agent_token: String,
     client_token: String,
     /// host name -> agent public key, fixed at first registration
@@ -98,6 +102,7 @@ impl HubFile {
 
 struct Store {
     path: PathBuf,
+    hub_key: proto::e2e::Keypair,
     agent_token: String,
     client_token: String,
     pins: Mutex<BTreeMap<String, String>>,
@@ -115,6 +120,11 @@ impl Store {
                 None => {}
             }
         }
+        if f.hub_key.is_empty() {
+            f.hub_key = proto::b64enc(&proto::e2e::generate()?.private);
+            changed = true;
+        }
+        let hub_key = proto::e2e::keypair_from_private(&proto::b64dec(&f.hub_key)?)?;
         if f.agent_token.len() < 16 || f.client_token.len() < 16 {
             bail!("tokens must be at least 16 characters");
         }
@@ -124,11 +134,12 @@ impl Store {
         if changed {
             f.write(&path)?;
         }
-        Ok(Self { path, agent_token: f.agent_token, client_token: f.client_token, pins: Mutex::new(f.pins) })
+        Ok(Self { path, hub_key, agent_token: f.agent_token, client_token: f.client_token, pins: Mutex::new(f.pins) })
     }
 
     fn save_pins(&self, pins: &BTreeMap<String, String>) -> Result<()> {
         let mut f = HubFile::read(&self.path)?.unwrap_or_default();
+        f.hub_key = proto::b64enc(&self.hub_key.private);
         f.agent_token.clone_from(&self.agent_token);
         f.client_token.clone_from(&self.client_token);
         f.pins = pins.clone();
@@ -168,7 +179,7 @@ impl Store {
 
 struct AgentConn {
     id: u64,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: Out,
     info: HostInfo,
     addr: SocketAddr,
     since: Instant,
@@ -185,7 +196,7 @@ struct Route {
 struct State {
     next_id: u64,
     agents: HashMap<String, AgentConn>,
-    clients: HashMap<u64, mpsc::UnboundedSender<Message>>,
+    clients: HashMap<u64, Out>,
     /// hub-wide channel id -> route
     routes: HashMap<u64, Route>,
     /// (client id, client's chan id) -> hub-wide channel id
@@ -206,6 +217,9 @@ impl State {
 }
 
 type Shared = Arc<Mutex<State>>;
+/// Queue of plaintext JSON messages for one connection; its pump encrypts them.
+type Out = mpsc::UnboundedSender<Vec<u8>>;
+type Link = (LinkTx, LinkRx);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -255,22 +269,27 @@ async fn main() -> Result<()> {
 }
 
 fn print_setup(args: &Args, store: &Store, tls: bool) {
-    let scheme = if tls { "wss" } else { "ws" };
     let hub = match &args.public_addr {
         Some(a) if a.contains("://") => a.clone(),
-        Some(a) => format!("{scheme}://{a}"),
-        None => format!("{scheme}://<this-server-address>:{}", args.listen.port()),
+        Some(a) if tls => format!("wss://{a}"),
+        Some(a) => a.clone(),
+        None if tls => format!("wss://<this-server-address>:{}", args.listen.port()),
+        None => format!("<this-server-address>:{}", args.listen.port()),
     };
+    let invite = proto::setup::Invite {
+        hub_key: store.hub_key.public_b64(),
+        client_token: store.client_token.clone(),
+        agent_token: store.agent_token.clone(),
+    }
+    .encode();
     println!(
-        "\nminion-hub {} listening on {}{} (state: {})\n\n\
-         On your machine (client), once:\n    minion init {hub} {}\n\n\
-         On each server (agent):\n    sudo ./minion-agent --hub {hub} --token {} --allow <output of `minion key`>\n",
+        "\nminion-hub {} listening on {}{}\nstate: {}\n\n\
+         Next, on your own machine run:\n\n    minion init {hub} {invite}\n\n\
+         (It prints the command to start agents on your servers.)\n",
         proto::VERSION,
         args.listen,
         if tls { " with TLS" } else { "" },
         store.path.display(),
-        store.client_token,
-        store.agent_token,
     );
 }
 
@@ -314,10 +333,12 @@ where
     )
     .await??;
 
+    let (mut ltx, mut lrx) =
+        tokio::time::timeout(Duration::from_secs(10), proto::link::accept(&mut ws, &store.hub_key)).await??;
     let hello = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let msg = ws.next().await.ok_or_else(|| anyhow!("closed before hello"))??;
-            if let Some(h) = proto::ws::decode::<Hello>(&msg)? {
+            if let Some(h) = lrx.decode::<Hello>(&msg)? {
                 return Ok::<_, anyhow::Error>(h);
             }
         }
@@ -327,25 +348,23 @@ where
     match hello {
         Hello::Agent { token, name, info } => {
             if !ct_eq(&token, &store.agent_token) {
-                return reject(ws, addr, "bad agent token").await;
+                return reject(ws, &mut ltx, addr, "bad agent token").await;
             }
             if name.is_empty() || name.len() > 64 || !name.chars().all(valid_name_char) {
-                return reject(ws, addr, "host name must be 1-64 chars of [A-Za-z0-9._-]").await;
+                return reject(ws, &mut ltx, addr, "host name must be 1-64 chars of [A-Za-z0-9._-]").await;
             }
             if let Err(reason) = store.check_pin(&name, &info.pubkey) {
-                return reject(ws, addr, &reason).await;
+                return reject(ws, &mut ltx, addr, &reason).await;
             }
-            ws.send(proto::ws::encode(&Welcome::Ok { hub_version: proto::VERSION.into() }))
-                .await?;
-            run_agent(ws, addr, name, info, state).await
+            ws.send(ltx.encode(&Welcome::Ok { hub_version: proto::VERSION.into() })).await?;
+            run_agent(ws, (ltx, lrx), addr, name, info, state).await
         }
         Hello::Client { token } => {
             if !ct_eq(&token, &store.client_token) {
-                return reject(ws, addr, "bad client token").await;
+                return reject(ws, &mut ltx, addr, "bad client token").await;
             }
-            ws.send(proto::ws::encode(&Welcome::Ok { hub_version: proto::VERSION.into() }))
-                .await?;
-            run_client(ws, addr, state).await
+            ws.send(ltx.encode(&Welcome::Ok { hub_version: proto::VERSION.into() })).await?;
+            run_client(ws, (ltx, lrx), addr, state).await
         }
     }
 }
@@ -354,28 +373,30 @@ fn valid_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
 }
 
-async fn reject<S>(mut ws: WebSocketStream<S>, addr: SocketAddr, reason: &str) -> Result<()>
+async fn reject<S>(mut ws: WebSocketStream<S>, ltx: &mut LinkTx, addr: SocketAddr, reason: &str) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     warn!(%addr, "rejected: {reason}");
     // Slow down token guessing a little.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    ws.send(proto::ws::encode(&Welcome::Rejected { reason: reason.into() })).await?;
+    ws.send(ltx.encode(&Welcome::Rejected { reason: reason.into() })).await?;
     let _ = ws.close(None).await;
     Ok(())
 }
 
-/// Drive one websocket: frames from `rx` go out, incoming frames go to `on_msg`.
-/// Sends keepalive pings and drops the link after `IDLE_TIMEOUT_SECS` of silence.
+/// Drive one websocket: messages from `rx` are encrypted and sent, incoming frames are
+/// decrypted and handed to `on_msg`. Sends keepalive pings and drops the link after
+/// `IDLE_TIMEOUT_SECS` of silence.
 async fn pump<S, F>(
     ws: WebSocketStream<S>,
-    mut rx: mpsc::UnboundedReceiver<Message>,
+    (mut ltx, mut lrx): Link,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut on_msg: F,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    F: FnMut(Message) -> Result<()>,
+    F: FnMut(Vec<u8>) -> Result<()>,
 {
     let (mut sink, mut stream) = ws.split();
     let mut ping = tokio::time::interval(Duration::from_secs(proto::PING_INTERVAL_SECS));
@@ -384,14 +405,14 @@ where
     loop {
         tokio::select! {
             out = rx.recv() => match out {
-                Some(m) => sink.send(m).await?,
+                Some(m) => sink.send(ltx.seal(&m)?).await?,
                 None => return Ok(()), // replaced or shut down
             },
             inc = stream.next() => {
                 let m = inc.ok_or_else(|| anyhow!("closed"))??;
                 last_seen = Instant::now();
                 if let Message::Close(_) = m { return Ok(()); }
-                on_msg(m)?;
+                if let Some(plain) = lrx.open(&m)? { on_msg(plain)?; }
             }
             _ = ping.tick() => {
                 if last_seen.elapsed() > idle { bail!("idle timeout"); }
@@ -401,12 +422,13 @@ where
     }
 }
 
-fn send_json<T: proto::serde::Serialize>(tx: &mpsc::UnboundedSender<Message>, msg: &T) {
-    let _ = tx.send(proto::ws::encode(msg));
+fn send_json<T: proto::serde::Serialize>(tx: &Out, msg: &T) {
+    let _ = tx.send(serde_json::to_vec(msg).expect("serializable"));
 }
 
 async fn run_agent<S>(
     ws: WebSocketStream<S>,
+    link: Link,
     addr: SocketAddr,
     name: String,
     info: HostInfo,
@@ -428,8 +450,8 @@ where
     };
     info!(host = %name, %addr, hostname = %info.hostname, uid = info.uid, "agent online");
 
-    let res = pump(ws, rx, |m| {
-        let Some(msg) = proto::ws::decode::<AgentToHub>(&m)? else { return Ok(()) };
+    let res = pump(ws, link, rx, |m| {
+        let msg: AgentToHub = serde_json::from_slice(&m)?;
         let mut st = state.lock().unwrap();
         match msg {
             AgentToHub::ToClient { chan, payload } => {
@@ -472,7 +494,7 @@ fn drop_agent_routes(st: &mut State, name: &str, agent_id: u64, reason: &str) {
     }
 }
 
-async fn run_client<S>(ws: WebSocketStream<S>, addr: SocketAddr, state: Shared) -> Result<()>
+async fn run_client<S>(ws: WebSocketStream<S>, link: Link, addr: SocketAddr, state: Shared) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -485,8 +507,8 @@ where
     };
     info!(%addr, client = id, "client connected");
 
-    let res = pump(ws, rx, |m| {
-        let Some(msg) = proto::ws::decode::<ClientToHub>(&m)? else { return Ok(()) };
+    let res = pump(ws, link, rx, |m| {
+        let msg: ClientToHub = serde_json::from_slice(&m)?;
         let mut st = state.lock().unwrap();
         match msg {
             ClientToHub::ListHosts { req } => {

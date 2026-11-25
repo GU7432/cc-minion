@@ -27,31 +27,30 @@ Needs `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl` a
 
 ## Usage
 
-Three commands, no certificates, no config files to write by hand.
+Three steps, each one command; every step prints the next one. No certificates.
 
-**1. Hub** (any machine both sides can reach, e.g. a small VPS):
+**1. Hub** (a machine both sides can reach, e.g. a small VPS):
 ```sh
-./minion-hub
+./minion-hub --public-addr 203.0.113.5:8443
 ```
-First start generates the agent and client tokens (kept in `~/.config/minion/hub.json`)
-and prints the exact commands for steps 2 and 3. Pass `--public-addr 203.0.113.5:8443`
-to have them filled in with the right address. Listens on `0.0.0.0:8443` (`--listen`).
+First start creates the hub's key and tokens (`~/.config/minion/hub.json`) and prints
+`minion init …` for step 2. Listens on `0.0.0.0:8443` (`--listen`).
 
-**2. Client** (your machine, once):
+**2. Your machine** (once):
 ```sh
-minion init 203.0.113.5:8443 <client token>
+minion init 203.0.113.5:8443 mi1_…
 ```
-Saves the config, creates this client's key, checks the hub, and prints the `--allow`
-value for the agents.
+Saves the config, creates this client's key and an enrollment secret, checks the hub and
+prints the agent command for step 3. `minion join-code` prints it again later.
 
-**3. Agent** (each server; copy the binary over and run it, nothing to install):
+**3. Each server** (copy the binary over; nothing to install):
 ```sh
-sudo ./minion-agent --hub 203.0.113.5:8443 --token <agent token> --allow <client key>
+sudo ./minion-agent mj1_…
 ```
 Run it as root for root commands. Ctrl+C stops it; it reconnects by itself if the hub
-goes away. `--name` defaults to the hostname. `--allow` can be repeated (or
-comma-separated in `MINION_ALLOW`) for several clients. On first run it creates its key
-in `~/.config/minion/agent.key` (`--key` to put it elsewhere) and logs its public key.
+goes away. `--name` defaults to the hostname. Its key is created in
+`~/.config/minion/agent.key` on first run (`--key` to put it elsewhere). To let several
+clients use one agent, pass each client's join code.
 
 Then:
 ```sh
@@ -66,51 +65,50 @@ cat nginx.conf | minion exec web1 --stdin -- 'cat > /etc/nginx/nginx.conf'
 
 ## Security model
 
-Security does not depend on the hub or on TLS. The hub is a dumb relay.
+Two layers of encryption, no certificates. Both use Noise with X25519, ChaCha20-Poly1305
+and BLAKE2s, the building blocks of WireGuard.
 
-- **End-to-end encryption.** Every command runs in its own Noise
-  `IK_25519_ChaChaPoly_BLAKE2s` session between client and agent, the same construction
-  WireGuard uses: X25519 key agreement, ChaCha20-Poly1305 authenticated encryption,
-  BLAKE2s hashing, ~128-bit security. Fresh ephemeral keys per command give forward
-  secrecy: stealing a key later does not decrypt recorded traffic. The hub (or anyone on
-  the network) sees only ciphertext.
-- **Mutual authentication.** An agent only accepts clients whose public key it was given
-  with `--allow`; the client only talks to the agent key it has pinned. Holding the hub,
-  or both tokens, does not let anyone run commands or read output.
-- **Tamper-proof stream.** Every message is authenticated and numbered: anything
-  modified, reordered, replayed or dropped makes the session fail. No command runs before
-  the handshake completes, so replayed traffic can't re-run anything. A command's stdin
-  only reaches EOF through an authenticated end marker; if the stream is cut early the
-  command is killed instead, so a truncated upload can't produce a half-written file.
-- **Host keys.** The client pins each agent's key in `~/.config/minion/known_hosts` on
-  first contact (like ssh). To rule out an impersonated first contact, pin by hand
-  first: `minion trust web1 <key from the agent's startup log>`. A changed key is refused
-  until `minion forget web1`.
-- **Hub tokens** only keep strangers off the hub. On plain `ws://` they travel
-  unencrypted; someone who captures them can see host names and register *new* hosts,
-  but cannot take over an existing name: the hub binds each name to the first agent key
-  that registers it (`minion-hub --unpin NAME` releases one after reinstalling an agent).
-- Not protected against a future quantum computer recording traffic today (X25519 is not
-  post-quantum), same as WireGuard and most of TLS today.
+```
+client ══[A: link to hub]══ hub ══[A: link to hub]══ agent
+   ╚═══════════════[B: end-to-end, per command]═══════════╝
+```
+
+**A. Each connection to the hub** (Noise NK). The hub's public key is inside the invite
+and join codes, so agents and clients verify they reach the real hub, and the network sees
+nothing: not the tokens, not the host names, not the traffic pattern inside.
+
+**B. Client to agent, per command** (Noise IKpsk2, the same pattern as WireGuard with a
+pre-shared key). The hub relays only ciphertext.
+- Mutual authentication: the agent accepts only clients whose join code it was started
+  with; the client only talks to the agent key it has pinned. Owning the hub, or the
+  tokens, does not let anyone run commands or read output.
+- Fresh ephemeral keys per command (forward secrecy), plus a 256-bit pre-shared key derived
+  from the enrollment secret. Symmetric keys are not threatened by quantum computers, so
+  traffic recorded today stays confidential even if X25519 is broken one day.
+- Every message is authenticated and numbered: modified, reordered, replayed or dropped
+  data ends the session. Nothing runs before the handshake completes. stdin reaches EOF
+  only through an authenticated end marker; if the stream is cut early the command is
+  killed instead, so a truncated upload can't produce a half-written file.
+
+**Verifying agents on first contact.** Each agent proves its public key with a MAC keyed
+by the enrollment secret (which the hub never sees), so the client pins it on first use
+without trusting the hub. A host without a valid proof is refused (`minion trust` pins one
+by hand). A changed key is refused until `minion forget NAME`.
+
+**Host names on the hub** are bound to the first agent key that registers them, so a
+leaked agent token can't take over an existing host (`minion-hub --unpin NAME` after
+reinstalling an agent).
+
+What remains: the hub itself knows host names and who talks to whom, when and how much
+(it routes), but not what. One enrollment secret is shared by all agents of a client, so
+a compromised server could vouch for new fake hosts, but cannot impersonate existing,
+pinned ones or read other servers' traffic.
 
 ### Optional: TLS on the hub
 
-Not needed for the guarantees above; it additionally hides tokens and host names from the
-network and helps where only HTTPS gets through. Either put Caddy/nginx in front (they
-handle certificates) and use `wss://` URLs, or give the hub a certificate directly:
+Not needed for any of the above. Useful only where networks let nothing but HTTPS
+through: put Caddy/nginx in front and use a `wss://` address, or run
 `./minion-hub --tls-cert fullchain.pem --tls-key privkey.pem`.
-
-For a self-signed setup, rustls refuses a certificate that is its own CA, so make a CA
-plus a leaf:
-```sh
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-  -subj /CN=minion-ca -keyout ca.key -out ca.pem
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -subj /CN=hub.example.com -keyout key.pem -out hub.csr
-openssl x509 -req -in hub.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 3650 \
-  -extfile <(printf 'subjectAltName=DNS:hub.example.com\nbasicConstraints=CA:FALSE') -out cert.pem
-```
-Hub uses `cert.pem`/`key.pem`; agents and clients pass `--ca ca.pem`.
 
 ## Claude Code (MCP)
 
@@ -118,7 +116,7 @@ Hub uses `cert.pem`/`key.pem`; agents and clients pass `--ca ca.pem`.
 claude mcp add minion -- /path/to/minion mcp          # this project only
 claude mcp add -s user minion -- /path/to/minion mcp  # all projects
 ```
-It reads the same `~/.config/minion/config`. Tools:
+It uses the config written by `minion init`. Tools:
 
 | Tool | What it does |
 |------|--------------|
