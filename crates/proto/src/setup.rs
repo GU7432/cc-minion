@@ -2,10 +2,15 @@
 //! secret they carry.
 //!
 //! - **invite** (`mi1_…`), printed by the hub for the client: hub public key + both tokens.
-//! - **join** (`mj1_…`), printed by `minion init` for agents: hub address and key, agent
-//!   token, the client's public key and the client's enrollment secret.
+//! - **join** (`mj1_…`), printed by `minion join-code <name>` for ONE agent: hub address and
+//!   key, agent token, the host name, the client's public key and that host's secret.
 //!
-//! From the enrollment secret both sides derive
+//! The client keeps one master secret. Each host gets its own secret derived from the
+//! master secret and its name (`host_secret`); a host's join code carries only that value,
+//! from which neither the master secret nor any other host's secret can be computed. So a
+//! compromised server can't vouch for other host names or learn other hosts' keys.
+//!
+//! From a host secret both sides derive
 //! - a 256-bit pre-shared key mixed into every client<->agent Noise session (`IKpsk2`), so
 //!   recorded traffic stays safe even if X25519 is broken later (e.g. by a quantum computer);
 //! - a MAC key with which the agent proves its public key to the client through the hub,
@@ -30,9 +35,11 @@ pub struct Join {
     pub hub: String,
     pub hub_key: String,
     pub agent_token: String,
+    /// Host name this code is for; the agent registers under it.
+    pub name: String,
     /// Client public key allowed to use this agent.
     pub client: String,
-    /// Enrollment secret (32 bytes, base64).
+    /// This host's secret (32 bytes, base64), see `host_secret`.
     pub secret: String,
 }
 
@@ -69,11 +76,26 @@ impl Join {
     }
     pub fn decode(s: &str) -> Result<Self> {
         let v: Self = decode(JOIN_PREFIX, "join code", s)?;
+        check_name(&v.name)?;
         crate::e2e::parse_pubkey(&v.hub_key)?;
         crate::e2e::parse_pubkey(&v.client)?;
         parse_secret(&v.secret)?;
         Ok(v)
     }
+}
+
+/// Host names: 1-64 characters of `[A-Za-z0-9._-]` (the hub enforces the same).
+pub fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        bail!("host name must be 1-64 characters of A-Z a-z 0-9 . _ - (got '{name}')");
+    }
+    Ok(())
+}
+
+/// The secret for host `name`, derived from the client's master secret.
+pub fn host_secret(master: &[u8; 32], name: &str) -> [u8; 32] {
+    let key = blake3::derive_key("cc-minion 2026 host secret v1", master);
+    *blake3::keyed_hash(&key, name.as_bytes()).as_bytes()
 }
 
 pub fn new_secret() -> String {
@@ -115,6 +137,9 @@ pub fn ensure_same_hub(joins: &[Join]) -> Result<()> {
             if j.hub != first.hub || j.hub_key != first.hub_key || j.agent_token != first.agent_token {
                 bail!("all join codes must be for the same hub");
             }
+            if j.name != first.name {
+                bail!("all join codes must be for the same host name ('{}' vs '{}')", first.name, j.name);
+            }
         }
     }
     Ok(())
@@ -131,6 +156,7 @@ mod tests {
             hub: "ws://1.2.3.4:8443".into(),
             hub_key: k.public_b64(),
             agent_token: "t".into(),
+            name: "web1".into(),
             client: k.public_b64(),
             secret: new_secret(),
         };
@@ -145,5 +171,20 @@ mod tests {
         assert!(!verify_enrollment(&s, "web2", &k.public, &[p.clone()]));
         assert!(!verify_enrollment(&other, "web1", &k.public, &[p]));
         assert_ne!(psk(&s), psk(&other));
+    }
+
+    #[test]
+    fn host_secrets_are_independent() {
+        let m = parse_secret(&new_secret()).unwrap();
+        let (a, b) = (host_secret(&m, "web1"), host_secret(&m, "web2"));
+        assert_ne!(a, b);
+        assert_eq!(a, host_secret(&m, "web1"));
+        assert_ne!(a, m);
+        let k = crate::e2e::generate().unwrap();
+        // web1's secret can't produce a proof that verifies for web2
+        let p = enrollment_proof(&a, "web2", &k.public);
+        assert!(!verify_enrollment(&b, "web2", &k.public, &[p]));
+        assert!(check_name("db-1.prod").is_ok());
+        assert!(check_name("a b").is_err());
     }
 }

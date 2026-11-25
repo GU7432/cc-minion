@@ -40,17 +40,17 @@ First start creates the hub's key and tokens (`~/.config/minion/hub.json`) and p
 ```sh
 minion init 203.0.113.5:8443 mi1_…
 ```
-Saves the config, creates this client's key and an enrollment secret, checks the hub and
-prints the agent command for step 3. `minion join-code` prints it again later.
+Saves the config, creates this client's key and a master secret, and checks the hub.
 
-**3. Each server** (copy the binary over; nothing to install):
+**3. Each server**: on your machine run `minion join-code web1`; it prints the line for
+server `web1` (one code per server). Copy the agent binary over and run that line:
 ```sh
 sudo ./minion-agent mj1_…
 ```
 Run it as root for root commands. Ctrl+C stops it; it reconnects by itself if the hub
-goes away. `--name` defaults to the hostname. Its key is created in
+goes away. It registers under the name in its join code. Its key is created in
 `~/.config/minion/agent.key` on first run (`--key` to put it elsewhere). To let several
-clients use one agent, pass each client's join code.
+clients use one agent, pass each client's join code for that server.
 
 Then:
 ```sh
@@ -83,15 +83,19 @@ pre-shared key). The hub relays only ciphertext.
   with; the client only talks to the agent key it has pinned. Owning the hub, or the
   tokens, does not let anyone run commands or read output.
 - Fresh ephemeral keys per command (forward secrecy), plus a 256-bit pre-shared key derived
-  from the enrollment secret. Symmetric keys are not threatened by quantum computers, so
+  from that host's secret. Symmetric keys are not threatened by quantum computers, so
   traffic recorded today stays confidential even if X25519 is broken one day.
 - Every message is authenticated and numbered: modified, reordered, replayed or dropped
   data ends the session. Nothing runs before the handshake completes. stdin reaches EOF
   only through an authenticated end marker; if the stream is cut early the command is
   killed instead, so a truncated upload can't produce a half-written file.
 
+**Per-host secrets.** The client keeps one master secret; each server's secret is derived
+from it and the server's name, and only that value goes into its join code. One server's
+secret reveals neither the master secret nor any other server's.
+
 **Verifying agents on first contact.** Each agent proves its public key with a MAC keyed
-by the enrollment secret (which the hub never sees), so the client pins it on first use
+by its host secret (which the hub never sees), so the client pins it on first use
 without trusting the hub. A host without a valid proof is refused (`minion trust` pins one
 by hand). A changed key is refused until `minion forget NAME`.
 
@@ -100,9 +104,8 @@ leaked agent token can't take over an existing host (`minion-hub --unpin NAME` a
 reinstalling an agent).
 
 What remains: the hub itself knows host names and who talks to whom, when and how much
-(it routes), but not what. One enrollment secret is shared by all agents of a client, so
-a compromised server could vouch for new fake hosts, but cannot impersonate existing,
-pinned ones or read other servers' traffic.
+(it routes), but not what. A compromised server exposes only itself: its secret can't
+vouch for any other host name or decrypt other servers' traffic.
 
 ### Optional: TLS on the hub
 

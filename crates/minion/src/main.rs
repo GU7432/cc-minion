@@ -56,16 +56,18 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Set up this machine with the line printed by minion-hub; prints the command
-    /// for starting agents.
+    /// Set up this machine with the line printed by minion-hub.
     Init {
         /// Hub address, e.g. 203.0.113.5:8443 (or a ws:// / wss:// URL)
         hub: String,
         /// Invite printed by minion-hub (mi1_...)
         invite: String,
     },
-    /// Print the command for starting an agent on a server again.
-    JoinCode,
+    /// Print the command that starts the agent on server NAME (one code per server).
+    JoinCode {
+        /// Name the server will have, e.g. web1
+        name: String,
+    },
     /// Run as an MCP server on stdio (for Claude Code: `claude mcp add minion -- minion mcp`).
     Mcp,
     /// Print this client's public key.
@@ -132,11 +134,19 @@ async fn run(cli: Cli) -> Result<u8> {
                 Ok(mut cl) => eprintln!("hub OK ({} host(s) connected)", cl.hosts().await?.len()),
                 Err(e) => eprintln!("warning: could not reach the hub yet: {e:#}"),
             }
-            print_agent_command(&c)?;
+            println!(
+                "\nNext, for each server run here:  minion join-code <name for that server>\n\
+                 It prints the command to run on that server."
+            );
             Ok(0)
         }
-        Cmd::JoinCode => {
-            print_agent_command(&conf()?)?;
+        Cmd::JoinCode { ref name } => {
+            let c = conf()?;
+            println!(
+                "On server '{name}', copy minion-agent over and run:\n\n    sudo ./minion-agent {}\n\n\
+                 This line is for '{name}' only; keep it private.",
+                c.join_code(name)?
+            );
             Ok(0)
         }
         Cmd::Mcp => {
@@ -208,15 +218,6 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(out.status())
         }
     }
-}
-
-fn print_agent_command(c: &Conf) -> Result<()> {
-    println!(
-        "\nOn each server, copy minion-agent over and run:\n\n    sudo ./minion-agent {}\n\n\
-         (Keep this line private: it lets an agent accept this client. `minion join-code` shows it again.)",
-        c.join_code()?
-    );
-    Ok(())
 }
 
 fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {

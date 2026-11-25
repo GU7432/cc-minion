@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use proto::e2e::{self, Initiator, Keypair, Session};
 use proto::link::{LinkRx, LinkTx};
-use proto::setup::verify_enrollment;
+use proto::setup::{host_secret, verify_enrollment};
 use proto::{ClientToHub, Hello, HostEntry, HubToClient, Request, Response, Stream};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -20,7 +20,7 @@ pub struct Conf {
     pub token: String,
     /// Kept so `minion join-code` can build join codes for agents.
     pub agent_token: String,
-    /// Enrollment secret shared with this client's agents (see `proto::setup`).
+    /// Master secret; each host's secret is derived from it (see `proto::setup`).
     pub secret: [u8; 32],
     pub ca: Option<String>,
 }
@@ -91,14 +91,16 @@ impl Conf {
         Ok(())
     }
 
-    /// Join code that lets an agent accept this client.
-    pub fn join_code(&self) -> Result<String> {
+    /// Join code for the agent on host `name`.
+    pub fn join_code(&self, name: &str) -> Result<String> {
+        proto::setup::check_name(name)?;
         Ok(proto::setup::Join {
             hub: self.hub.clone(),
             hub_key: proto::b64enc(&self.hub_key),
             agent_token: self.agent_token.clone(),
+            name: name.to_string(),
             client: client_key()?.public_b64(),
-            secret: proto::b64enc(&self.secret),
+            secret: proto::b64enc(&host_secret(&self.secret, name)),
         }
         .encode())
     }
@@ -153,7 +155,7 @@ impl KnownHosts {
             Some(_) => "MISMATCH",
             None => {
                 let ok = e2e::parse_pubkey(&h.info.pubkey)
-                    .is_ok_and(|k| verify_enrollment(secret, &h.name, &k, &h.info.proofs));
+                    .is_ok_and(|k| verify_enrollment(&host_secret(secret, &h.name), &h.name, &k, &h.info.proofs));
                 if ok { "new" } else { "unverified" }
             }
         }
@@ -225,7 +227,7 @@ impl Client {
             .ok_or_else(|| anyhow!("host '{host}' is not connected"))?;
         let mut kh = KnownHosts::load()?;
         let reported = e2e::parse_pubkey(&entry.info.pubkey).context("hub reported a malformed key")?;
-        let enrolled = verify_enrollment(&self.secret, host, &reported, &entry.info.proofs);
+        let enrolled = verify_enrollment(&host_secret(&self.secret, host), host, &reported, &entry.info.proofs);
         match kh.map.get(host) {
             Some(k) if *k == entry.info.pubkey => {}
             Some(k) => bail!(
@@ -245,9 +247,9 @@ impl Client {
                 kh.save()?;
             }
             None => bail!(
-                "host '{host}' was not started with this client's join code (no valid enrollment \
-                 proof), so its identity can't be verified. Start it with the code from \
-                 `minion join-code`, or if you trust it anyway: minion trust {host} <key from the agent's log>"
+                "host '{host}' was not started with this client's join code for '{host}' (no valid \
+                 enrollment proof), so its identity can't be verified. Start it with the code from \
+                 `minion join-code {host}`, or if you trust it anyway: minion trust {host} <key from the agent's log>"
             ),
         }
         e2e::parse_pubkey(&kh.map[host])
@@ -269,7 +271,7 @@ impl Client {
         let ws = &mut self.ws;
 
         let (tx, rx) = (&mut self.tx, &mut self.rx);
-        let (ini, m1) = Initiator::start(&client_key()?, &agent_pub, &proto::setup::psk(&self.secret))?;
+        let (ini, m1) = Initiator::start(&client_key()?, &agent_pub, &proto::setup::psk(&host_secret(&self.secret, host)))?;
         ws.send(tx.encode(&to_agent(host, CHAN, m1.to_value()))).await?;
         let mut sess: Session = loop {
             let m = ws.next().await.ok_or_else(|| anyhow!("hub closed the connection"))??;

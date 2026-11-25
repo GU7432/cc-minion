@@ -33,16 +33,14 @@ use tracing::{error, info, warn};
 #[command(
     version,
     about = "minion agent: run on a server, connects out to a minion hub",
-    after_help = "Usage: sudo ./minion-agent <join code printed by `minion init`>"
+    after_help = "Usage: sudo ./minion-agent <join code printed by `minion join-code <name>`>"
 )]
 struct Args {
-    /// Join code (mj1_...) from `minion init` / `minion join-code`. Several codes (from
-    /// different clients of the same hub) can be given to allow each of those clients.
+    /// Join code (mj1_...) printed by `minion join-code <name>`; the agent registers under
+    /// that name. Several codes (from different clients of the same hub, for the same
+    /// name) allow each of those clients.
     #[arg(env = "MINION_JOIN", value_delimiter = ',', required = true)]
     join: Vec<String>,
-    /// Name this host registers under (default: system hostname).
-    #[arg(long, env = "MINION_NAME")]
-    name: Option<String>,
     /// Agent private key file; created on first run.
     /// [default: ~/.config/minion/agent.key]
     #[arg(long, env = "MINION_KEY")]
@@ -110,7 +108,7 @@ async fn main() -> Result<()> {
     }
     let mut info = host_info();
     info.pubkey = key.public_b64();
-    let name = args.name.clone().unwrap_or_else(|| info.hostname.clone());
+    let name = joins[0].name.clone();
     let mut allowed = Vec::new();
     for j in &joins {
         let secret = proto::setup::parse_secret(&j.secret)?;
