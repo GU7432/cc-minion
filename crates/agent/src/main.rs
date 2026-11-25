@@ -4,6 +4,8 @@
 //! Every channel is end-to-end encrypted with Noise IK; only clients whose public key
 //! was passed with `--allow` can complete the handshake.
 
+mod policy;
+
 use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -15,7 +17,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
+use policy::{Audit, Deny};
 use proto::e2e::{self, Frame, Keypair};
+use serde_json::json;
 use proto::{AgentToHub, Hello, HostInfo, HubToAgent, Request, Response, Stream};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -47,11 +51,27 @@ struct Args {
     /// Extra CA certificate (PEM) to trust for the hub's TLS certificate.
     #[arg(long, env = "MINION_CA")]
     ca: Option<String>,
+    /// Extra regex; commands matching it are refused. Repeatable.
+    #[arg(long = "deny", value_name = "REGEX")]
+    deny: Vec<String>,
+    /// Turn off the built-in rules (rm -rf /, reboot/shutdown, mkfs, dd to disks,
+    /// fork bomb, killing the agent).
+    #[arg(long)]
+    no_default_deny: bool,
+    /// Append-only JSON-lines log of every command.
+    /// [default: ~/.config/minion/audit.log]
+    #[arg(long, env = "MINION_AUDIT_LOG")]
+    audit_log: Option<PathBuf>,
+    /// Don't write an audit log.
+    #[arg(long, conflicts_with = "audit_log")]
+    no_audit: bool,
 }
 
 struct Ctx {
     key: Keypair,
     allowed: Vec<Vec<u8>>,
+    deny: Deny,
+    audit: Audit,
 }
 
 enum Inbound {
@@ -96,7 +116,21 @@ async fn main() -> Result<()> {
     info!(%name, hub = %args.hub, allowed_clients = allowed.len(), "minion-agent {} starting", proto::VERSION);
     info!("agent public key: {}  (pin on the client: minion trust {name} {})", info.pubkey, info.pubkey);
 
-    let ctx = Arc::new(Ctx { key, allowed });
+    let deny = Deny::new(!args.no_default_deny, &args.deny)?;
+    let audit = if args.no_audit {
+        Audit::disabled()
+    } else {
+        let p = match &args.audit_log {
+            Some(p) => p.clone(),
+            None => proto::config_dir()?.join("audit.log"),
+        };
+        info!("audit log: {}", p.display());
+        Audit::open(&p)?
+    };
+    info!("deny rules: {}", deny.len());
+    audit.log(json!({"event": "start", "name": name, "hub": args.hub, "uid": info.uid, "version": proto::VERSION}));
+
+    let ctx = Arc::new(Ctx { key, allowed, deny, audit });
     let mut backoff = Duration::from_secs(1);
     loop {
         tokio::select! {
@@ -202,11 +236,14 @@ async fn channel(chan: u64, mut rx: mpsc::UnboundedReceiver<Inbound>, out: &mpsc
         }
         Err(e) => {
             warn!(chan, "rejected client: {e:#}");
+            ctx.audit.log(json!({"event": "rejected", "chan": chan, "reason": format!("{e:#}")}));
             send_frame(out, chan, Frame::Error { message: format!("{e:#}") }).await;
             return;
         }
     };
-    let client = e2e::fingerprint(&client);
+    let client_key = client;
+    let client = e2e::fingerprint(&client_key);
+    let mut audit_entry = Value::Null;
 
     let (resp_tx, mut resp_rx) = mpsc::channel::<Response>(64);
     let mut resp_tx = Some(resp_tx);
@@ -230,16 +267,35 @@ async fn channel(chan: u64, mut rx: mpsc::UnboundedReceiver<Inbound>, out: &mpsc
                     };
                     match req {
                         Request::Exec { cmd, timeout_secs, cwd, stdin } => {
-                            let Some(tx) = resp_tx.take() else {
+                            if resp_tx.is_none() {
                                 warn!(chan, "second Exec on one channel ignored");
                                 continue;
-                            };
+                            }
+                            if let Some(rule) = ctx.deny.check(&cmd) {
+                                warn!(chan, client, rule, "DENIED: {cmd}");
+                                ctx.audit.log(json!({"event": "denied", "chan": chan, "client": client_key, "cmd": cmd, "rule": rule}));
+                                let message = format!(
+                                    "refused by the agent's deny rule '{rule}'. These rules guard against \
+                                     accidents that would destroy the host or make it unreachable (the agent \
+                                     does not restart by itself). If this is really intended, a human has to \
+                                     do it, or restart the agent with --no-default-deny."
+                                );
+                                if let Ok(f) = sess.seal(&Response::Error { message }) {
+                                    send_frame(out, chan, f).await;
+                                }
+                                return;
+                            }
+                            let tx = resp_tx.take().expect("checked above");
                             let stdin_rx = stdin.then(|| {
                                 let (t, r) = mpsc::channel(16);
                                 stdin_tx = Some(t);
                                 r
                             });
                             info!(chan, client, cwd = cwd.as_deref().unwrap_or("-"), "exec: {cmd}");
+                            audit_entry = json!({"chan": chan, "client": client_key, "cmd": cmd, "cwd": cwd, "stdin": stdin, "timeout_secs": timeout_secs});
+                            let mut e = audit_entry.clone();
+                            e["event"] = "exec".into();
+                            ctx.audit.log(e);
                             let cancel = cancel.clone();
                             tokio::spawn(async move {
                                 exec(cmd, timeout_secs, cwd, stdin_rx, &tx, cancel).await;
@@ -272,6 +328,10 @@ async fn channel(chan: u64, mut rx: mpsc::UnboundedReceiver<Inbound>, out: &mpsc
                 Some(resp) => {
                     if let Response::Exit { .. } | Response::Error { .. } = &resp {
                         info!(chan, "done: {resp:?}");
+                        let mut e = audit_entry.clone();
+                        e["event"] = "done".into();
+                        e["result"] = serde_json::to_value(&resp).unwrap_or_default();
+                        ctx.audit.log(e);
                     }
                     match sess.seal(&resp) {
                         Ok(f) => send_frame(out, chan, f).await,

@@ -114,6 +114,18 @@ openssl x509 -req -in hub.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 365
 ```
 Hub uses `cert.pem`/`key.pem`; agents and clients pass `--ca ca.pem`.
 
+## Deny rules and audit log (agent)
+
+Built-in deny rules refuse commands that would wreck the host or cut it off for good,
+since the agent does not restart by itself: `rm -rf /`, reboot / shutdown / poweroff /
+`systemctl reboot` / `init 0|6` / sysrq, `mkfs` / `wipefs` / `dd` or `>` onto a disk
+device, the classic fork bomb, and `pkill|killall … minion`. They catch accidents, not
+intent: anyone allowed to run commands can rephrase around them.
+
+- `--deny REGEX` adds rules (repeatable); `--no-default-deny` drops the built-in ones.
+- Every exec, its result, refused commands and rejected clients are appended as JSON lines
+  to `~/.config/minion/audit.log` (mode 600; `--audit-log PATH`, or `--no-audit`).
+
 ## Behaviour notes
 
 - Commands run as `/bin/sh -c "<cmd>"` in their own process group.
@@ -127,5 +139,5 @@ Hub uses `cert.pem`/`key.pem`; agents and clients pass `--ca ca.pem`.
 - [x] **M1** hub routing, agent register/reconnect, CLI `hosts` / `exec`, TLS, static builds
 - [x] **M2** end-to-end encryption client↔agent (hub only relays ciphertext), per-agent keys
 - [x] **M3** MCP server mode (`minion mcp`): list_hosts, exec, read/write/edit file, background jobs
-- [ ] **M4** deny list for obvious accidents, audit log on the agent
+- [x] **M4** deny list for obvious accidents, audit log on the agent
 - [ ] **M5** install script, optional systemd unit
