@@ -37,12 +37,18 @@ export MINION_AGENT_TOKEN=... MINION_CLIENT_TOKEN=...
 Without `--tls-cert/--tls-key` it serves plain `ws://`, only meant for local testing or
 behind a reverse proxy that terminates TLS (Caddy, nginx).
 
+**Client key** (your machine, once): `minion key` prints this client's public key
+(created in `~/.config/minion/client.key` on first use).
+
 **Agent** (each server; copy the binary over and run it, nothing to install):
 ```sh
-sudo ./minion-agent --hub wss://hub.example.com:8443 --token "$AGENT_TOKEN" --name web1
+sudo ./minion-agent --hub wss://hub.example.com:8443 --token "$AGENT_TOKEN" --name web1 \
+     --allow <output of `minion key`>
 ```
 Run it as root for root commands. Ctrl+C stops it. It reconnects on its own if the hub
-goes away. `--name` defaults to the hostname.
+goes away. `--name` defaults to the hostname. `--allow` can be repeated (or
+comma-separated in `MINION_ALLOW`) for several clients. On first run it creates its key
+in `~/.config/minion/agent.key` (`--key` to put it elsewhere) and logs its public key.
 
 **Client** (your machine): put settings in `~/.config/minion/config`
 ```
@@ -60,6 +66,20 @@ cat nginx.conf | minion exec web1 --stdin -- 'cat > /etc/nginx/nginx.conf'
 `exec` streams stdout/stderr and exits with the remote exit code (124 on timeout,
 128+N if killed by signal N, 255 for minion's own errors). Default timeout is 600 s
 (`-t 0` = none). Ctrl+C kills the remote command's whole process group.
+
+## Security model
+
+- The hub authenticates agents and clients with two separate tokens, but it is **not
+  trusted with commands**: each command runs in its own Noise IK session
+  (X25519, ChaChaPoly, BLAKE2s) between client and agent. The hub relays ciphertext only.
+- An agent only accepts clients whose public key it was given with `--allow`. A hub (or
+  anyone holding the tokens) cannot run commands.
+- The client pins each agent's public key in `~/.config/minion/known_hosts` on first
+  contact (trust-on-first-use, like ssh). For a hub you don't fully trust, pin by hand
+  before first use: `minion trust web1 <key from the agent's startup log>`. A key change
+  is refused until `minion forget web1`.
+- No command executes before the handshake completes, so replayed traffic can't
+  re-run anything.
 
 ### Self-signed hub certificate
 
@@ -85,7 +105,7 @@ Hub uses `cert.pem`/`key.pem`; agents and clients pass `--ca ca.pem`.
 ## Roadmap
 
 - [x] **M1** hub routing, agent register/reconnect, CLI `hosts` / `exec`, TLS, static builds
-- [ ] **M2** end-to-end encryption client↔agent (hub only relays ciphertext), per-agent keys
+- [x] **M2** end-to-end encryption client↔agent (hub only relays ciphertext), per-agent keys
 - [ ] **M3** MCP server mode (`minion mcp`): list_hosts, exec, read/write file, background jobs
 - [ ] **M4** deny list for obvious accidents, audit log on the agent
 - [ ] **M5** install script, optional systemd unit

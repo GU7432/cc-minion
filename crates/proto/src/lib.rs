@@ -4,12 +4,14 @@
 //! - The *routing* layer (`Hello`, `AgentToHub`, `HubToAgent`, `ClientToHub`, `HubToClient`)
 //!   is what the hub reads. It only knows host names and channel ids.
 //! - The *payload* layer (`Request`, `Response`) travels inside `payload` fields and is
-//!   opaque to the hub. In M2 it becomes end-to-end ciphertext; the hub code stays the same.
+//!   opaque to the hub: it is wrapped in Noise encryption between client and agent
+//!   (see `e2e`).
 
 pub use serde;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod e2e;
 pub mod ws;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -17,6 +19,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Seconds between keepalive pings, and how long silence is tolerated before a link is dropped.
 pub const PING_INTERVAL_SECS: u64 = 20;
 pub const IDLE_TIMEOUT_SECS: u64 = 60;
+
+/// Raw bytes per Output/Stdin chunk; base64 + JSON must stay under `e2e::MAX_PLAINTEXT`.
+pub const CHUNK: usize = 32 * 1024;
 
 // ---------------------------------------------------------------- routing layer
 
@@ -43,6 +48,9 @@ pub struct HostInfo {
     pub arch: String,
     pub uid: u32,
     pub agent_version: String,
+    /// Agent's Noise static public key (base64). Reported via the hub, so clients
+    /// trust it on first use and pin it (see `minion trust`).
+    pub pubkey: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,10 +107,13 @@ pub enum Request {
         timeout_secs: Option<u64>,
         #[serde(default)]
         cwd: Option<String>,
-        /// Whole stdin, base64. `None` means stdin is /dev/null.
+        /// If true, stdin follows as `Stdin` chunks ended by `StdinEnd`;
+        /// otherwise stdin is /dev/null.
         #[serde(default)]
-        stdin_b64: Option<String>,
+        stdin: bool,
     },
+    Stdin { data_b64: String },
+    StdinEnd,
     /// Kill the running command on this channel.
     Cancel,
 }
@@ -145,4 +156,13 @@ pub fn b64enc(data: &[u8]) -> String {
 pub fn b64dec(s: &str) -> anyhow::Result<Vec<u8>> {
     use base64::Engine;
     Ok(base64::engine::general_purpose::STANDARD.decode(s)?)
+}
+
+/// `$XDG_CONFIG_HOME/minion` or `~/.config/minion`.
+pub fn config_dir() -> anyhow::Result<std::path::PathBuf> {
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+        return Ok(std::path::PathBuf::from(x).join("minion"));
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+    Ok(std::path::PathBuf::from(home).join(".config/minion"))
 }
