@@ -60,7 +60,7 @@ pub async fn handshake<T: Serialize>(
         if let Some(w) = rx.decode::<crate::Welcome>(&msg)? {
             return match w {
                 crate::Welcome::Ok { hub_version } => Ok((hub_version, tx, rx)),
-                crate::Welcome::Rejected { reason } => Err(anyhow!("hub rejected us: {reason}")),
+                crate::Welcome::Rejected { reason } => Err(anyhow!("hub rejected us: {}", crate::clean(&reason, 300))),
             };
         }
     }

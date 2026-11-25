@@ -32,6 +32,7 @@ impl Conf {
 
     fn read_file() -> Result<BTreeMap<String, String>> {
         let path = Self::path()?;
+        proto::check_private(&path)?;
         let mut file = BTreeMap::new();
         if let Ok(text) = std::fs::read_to_string(&path) {
             for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -87,15 +88,19 @@ impl Conf {
             writeln!(f, "ca = {ca}")?;
         }
         f.sync_all()?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
 
-    /// Join code for the agent on host `name`.
-    pub fn join_code(&self, name: &str) -> Result<String> {
+    /// Join code for the agent on host `name`; `hub` overrides the address agents dial.
+    pub fn join_code(&self, name: &str, hub: Option<&str>) -> Result<String> {
         proto::setup::check_name(name)?;
         Ok(proto::setup::Join {
-            hub: self.hub.clone(),
+            hub: hub.map(proto::normalize_hub_url).unwrap_or_else(|| self.hub.clone()),
             hub_key: proto::b64enc(&self.hub_key),
             agent_token: self.agent_token.clone(),
             name: name.to_string(),
@@ -207,10 +212,20 @@ impl Client {
         Ok(Self { ws, tx, rx, secret: conf.secret })
     }
 
+    /// Connected hosts. Everything but the name/key check is as reported via the hub, so
+    /// text fields are cleaned of control characters before anyone prints them.
     pub async fn hosts(&mut self) -> Result<Vec<HostEntry>> {
         self.ws.send(self.tx.encode(&ClientToHub::ListHosts { req: 1 })).await?;
         while let Some(m) = self.ws.next().await {
-            if let Some(HubToClient::Hosts { hosts, .. }) = self.rx.decode(&m?)? {
+            if let Some(HubToClient::Hosts { mut hosts, .. }) = self.rx.decode(&m?)? {
+                hosts.retain(|h| proto::setup::check_name(&h.name).is_ok());
+                for h in &mut hosts {
+                    h.info.hostname = proto::clean(&h.info.hostname, 64);
+                    h.info.os = proto::clean(&h.info.os, 64);
+                    h.info.arch = proto::clean(&h.info.arch, 16);
+                    h.info.agent_version = proto::clean(&h.info.agent_version, 16);
+                    h.remote_addr = proto::clean(&h.remote_addr, 64);
+                }
                 return Ok(hosts);
             }
         }
@@ -277,7 +292,7 @@ impl Client {
             let m = ws.next().await.ok_or_else(|| anyhow!("hub closed the connection"))??;
             match rx.decode::<HubToClient>(&m)? {
                 Some(HubToClient::FromAgent { payload, .. }) => break ini.finish(payload)?,
-                Some(HubToClient::Closed { reason, .. }) => bail!("{reason}"),
+                Some(HubToClient::Closed { reason, .. }) => bail!("{}", proto::clean(&reason, 300)),
                 _ => {}
             }
         };
@@ -322,9 +337,9 @@ impl Client {
                     Response::Exit { code, signal, timed_out, duration_ms } => {
                         return Ok(Outcome { code, signal, timed_out, duration_ms });
                     }
-                    Response::Error { message } => bail!("agent: {message}"),
+                    Response::Error { message } => bail!("agent: {}", proto::clean(&message, 1000)),
                 },
-                HubToClient::Closed { reason, .. } => bail!("{reason}"),
+                HubToClient::Closed { reason, .. } => bail!("{}", proto::clean(&reason, 300)),
                 HubToClient::Hosts { .. } => {}
             }
         }

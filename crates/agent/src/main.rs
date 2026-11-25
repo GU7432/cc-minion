@@ -38,8 +38,9 @@ use tracing::{error, info, warn};
 struct Args {
     /// Join code (mj1_...) printed by `minion join-code <name>`; the agent registers under
     /// that name. Several codes (from different clients of the same hub, for the same
-    /// name) allow each of those clients.
-    #[arg(env = "MINION_JOIN", value_delimiter = ',', required = true)]
+    /// name) allow each of those clients. `-` or nothing: read the codes from stdin, which
+    /// keeps them out of the process list (`ps`) where other local users could see them.
+    #[arg(env = "MINION_JOIN", value_delimiter = ',', hide_env_values = true)]
     join: Vec<String>,
     /// Agent private key file; created on first run.
     /// [default: ~/.config/minion/agent.key]
@@ -84,6 +85,9 @@ enum Inbound {
 type Out = AgentToHub;
 type Chans = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Inbound>>>>;
 
+/// Channels (commands in flight or handshaking) allowed at once.
+const MAX_CHANNELS: usize = 256;
+
 static SESSION_OK: AtomicBool = AtomicBool::new(false);
 
 #[tokio::main]
@@ -96,7 +100,15 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
 
-    let joins = args.join.iter().map(|j| Join::decode(j)).collect::<Result<Vec<_>>>()?;
+    let codes = if args.join.is_empty() || args.join == ["-"] {
+        read_codes_from_stdin()?
+    } else {
+        if std::env::var_os("MINION_JOIN").is_none() {
+            warn!("join code given on the command line: other users on this machine can read it with `ps`; prefer: echo '<code>' | sudo ./minion-agent -");
+        }
+        args.join.clone()
+    };
+    let joins = codes.iter().map(|j| Join::decode(j)).collect::<Result<Vec<_>>>()?;
     proto::setup::ensure_same_hub(&joins)?;
     let key_path = match &args.key {
         Some(p) => p.clone(),
@@ -214,6 +226,14 @@ fn route(msg: HubToAgent, out: &mpsc::Sender<Out>, chans: &Chans, ctx: &Arc<Ctx>
     match msg {
         HubToAgent::FromClient { chan, payload } => {
             let mut map = chans.lock().unwrap();
+            if !map.contains_key(&chan) && map.len() >= MAX_CHANNELS {
+                warn!(chan, "too many open channels; refusing a new one");
+                let out = out.clone();
+                tokio::spawn(async move {
+                    let _ = out.send(AgentToHub::Close { chan }).await;
+                });
+                return;
+            }
             let tx = map.entry(chan).or_insert_with(|| {
                 let (tx, rx) = mpsc::unbounded_channel();
                 let (out, chans, ctx) = (out.clone(), chans.clone(), ctx.clone());
@@ -381,6 +401,11 @@ async fn exec(
         .stderr(Stdio::piped())
         // Own process group, so timeout/cancel can kill everything the command started.
         .process_group(0)
+        // The agent's own settings (join code, key path) are not the command's business.
+        .env_remove("MINION_JOIN")
+        .env_remove("MINION_KEY")
+        .env_remove("MINION_CA")
+        .env_remove("MINION_AUDIT_LOG")
         .kill_on_drop(true);
     if let Some(d) = &cwd {
         c.current_dir(d);
@@ -480,6 +505,25 @@ async fn pipe(mut r: impl AsyncRead + Unpin, stream: Stream, out: mpsc::Sender<R
             }
         }
     }
+}
+
+fn read_codes_from_stdin() -> Result<Vec<String>> {
+    use std::io::{BufRead, IsTerminal};
+    if std::io::stdin().is_terminal() {
+        eprintln!("Paste the join code (mj1_...), then press Enter:");
+    }
+    let mut codes = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        codes.extend(line.split([',', ' ']).map(str::trim).filter(|c| !c.is_empty()).map(String::from));
+        if std::io::stdin().is_terminal() && !codes.is_empty() {
+            break;
+        }
+    }
+    if codes.is_empty() {
+        bail!("no join code given (pass it as an argument or on stdin)");
+    }
+    Ok(codes)
 }
 
 fn host_info() -> HostInfo {

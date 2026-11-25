@@ -183,3 +183,39 @@ pub fn random_hex(n: usize) -> String {
 pub fn normalize_hub_url(url: &str) -> String {
     if url.contains("://") { url.to_string() } else { format!("ws://{url}") }
 }
+
+/// Make a string from another machine safe to print or hand to a model: drop control
+/// characters (terminal escape sequences, newlines) and cap the length.
+pub fn clean(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().filter(|c| !c.is_control()).take(max_chars).collect();
+    if s.chars().filter(|c| !c.is_control()).count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Refuse to use a file holding secrets if other users can read it.
+pub fn check_private(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(m) = std::fs::metadata(path) {
+        let mode = m.permissions().mode();
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "{} holds secrets but is accessible by other users (mode {:o}); run: chmod 600 {}",
+                path.display(),
+                mode & 0o777,
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clean_strips_escapes() {
+        assert_eq!(super::clean("ok\x1b[31mred\x07\nnext", 100), "ok[31mrednext");
+        assert_eq!(super::clean("abcdef", 3), "abc…");
+    }
+}

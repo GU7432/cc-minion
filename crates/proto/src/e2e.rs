@@ -139,7 +139,7 @@ impl Session {
                 let n = self.t.read_message(&ct, &mut self.buf).map_err(|_| anyhow!("decryption failed"))?;
                 Ok(serde_json::from_slice(&self.buf[..n]).context("bad decrypted message")?)
             }
-            Frame::Error { message } => Err(anyhow!("peer error: {message}")),
+            Frame::Error { message } => Err(anyhow!("peer error: {}", crate::clean(&message, 300))),
         }
     }
 }
@@ -169,7 +169,7 @@ impl Initiator {
                 })?;
                 Ok(Session { t: self.0.into_transport_mode()?, buf })
             }
-            Frame::Error { message } => Err(anyhow!("agent refused: {message}")),
+            Frame::Error { message } => Err(anyhow!("agent refused: {}", crate::clean(&message, 300))),
         }
     }
 }
@@ -233,6 +233,25 @@ mod tests {
         let (ini, m1) = Initiator::start(&c, &a.public, &[8u8; 32]).unwrap();
         let (_, _, m2) = respond(&a, m1.to_value(), &allowed).unwrap();
         assert!(ini.finish(m2.to_value()).is_err());
+    }
+
+    #[test]
+    fn replayed_session_runs_nothing() {
+        // A hub records a whole session and replays it: the agent answers the replayed
+        // handshake with a fresh ephemeral key, so the recorded command can't be decrypted.
+        let (c, a) = (generate().unwrap(), generate().unwrap());
+        let psk = [3u8; 32];
+        let allowed = [AllowedClient { public: c.public.clone(), psk }];
+        let (ini, m1) = Initiator::start(&c, &a.public, &psk).unwrap();
+        let (mut sa, _, m2) = respond(&a, m1.to_value(), &allowed).unwrap();
+        let mut sc = ini.finish(m2.to_value()).unwrap();
+        let cmd = sc.seal(&"rm important").unwrap().to_value();
+        assert_eq!(sa.open::<String>(cmd.clone()).unwrap(), "rm important");
+        // replay both messages against a new agent-side session
+        let (mut sa2, _, _) = respond(&a, m1.to_value(), &allowed).unwrap();
+        assert!(sa2.open::<String>(cmd.clone()).is_err());
+        // and replaying the command inside the original session fails too (nonce reuse)
+        assert!(sa.open::<String>(cmd).is_err());
     }
 
     #[test]

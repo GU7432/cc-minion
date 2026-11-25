@@ -67,6 +67,10 @@ enum Cmd {
     JoinCode {
         /// Name the server will have, e.g. web1
         name: String,
+        /// Hub address the server should dial, if different from the one given to
+        /// `minion init` (e.g. init used 127.0.0.1 because the hub runs on this machine)
+        #[arg(long)]
+        hub: Option<String>,
     },
     /// Run as an MCP server on stdio (for Claude Code: `claude mcp add minion -- minion mcp`).
     Mcp,
@@ -140,12 +144,20 @@ async fn run(cli: Cli) -> Result<u8> {
             );
             Ok(0)
         }
-        Cmd::JoinCode { ref name } => {
+        Cmd::JoinCode { ref name, ref hub } => {
             let c = conf()?;
+            let addr = hub.as_deref().map(proto::normalize_hub_url).unwrap_or_else(|| c.hub.clone());
+            if is_local_address(&addr) {
+                eprintln!(
+                    "warning: this code makes the server dial {addr}, which only works on this \
+                     machine. For other servers add --hub <public address of the hub>.\n"
+                );
+            }
             println!(
-                "On server '{name}', copy minion-agent over and run:\n\n    sudo ./minion-agent {}\n\n\
-                 This line is for '{name}' only; keep it private.",
-                c.join_code(name)?
+                "On server '{name}', copy minion-agent over and run:\n\n    echo '{}' | sudo ./minion-agent -\n\n\
+                 This line is for '{name}' only; keep it private. (Piping it in keeps the code out \
+                 of the process list on that server.)",
+                c.join_code(name, hub.as_deref())?
             );
             Ok(0)
         }
@@ -218,6 +230,11 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(out.status())
         }
     }
+}
+
+fn is_local_address(url: &str) -> bool {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':']).next().unwrap_or("");
+    host == "localhost" || host.starts_with("127.") || host == "[" || host == "0.0.0.0"
 }
 
 fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {

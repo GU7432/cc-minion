@@ -34,7 +34,8 @@ Three steps, each one command; every step prints the next one. No certificates.
 ./minion-hub --public-addr 203.0.113.5:8443
 ```
 First start creates the hub's key and tokens (`~/.config/minion/hub.json`) and prints
-`minion init …` for step 2. Listens on `0.0.0.0:8443` (`--listen`).
+`minion init …` for step 2 (only then, since it contains the tokens; `--show-invite`
+prints it again). Listens on `0.0.0.0:8443` (`--listen`).
 
 **2. Your machine** (once):
 ```sh
@@ -45,8 +46,12 @@ Saves the config, creates this client's key and a master secret, and checks the 
 **3. Each server**: on your machine run `minion join-code web1`; it prints the line for
 server `web1` (one code per server). Copy the agent binary over and run that line:
 ```sh
-sudo ./minion-agent mj1_…
+echo 'mj1_…' | sudo ./minion-agent -
 ```
+Piping the code in keeps it out of `ps` on that server (`sudo ./minion-agent` alone asks
+for it; passing it as an argument works too but other local users can then read it).
+If `minion init` used an address only your machine can reach (e.g. `127.0.0.1` because the
+hub runs on the same machine), add `--hub <public address>` to `minion join-code`.
 Run it as root for root commands. Ctrl+C stops it; it reconnects by itself if the hub
 goes away. It registers under the name in its join code. Its key is created in
 `~/.config/minion/agent.key` on first run (`--key` to put it elsewhere). To let several
@@ -144,6 +149,16 @@ intent: anyone allowed to run commands can rephrase around them.
 - `--deny REGEX` adds rules (repeatable); `--no-default-deny` drops the built-in ones.
 - Every exec, its result, refused commands and rejected clients are appended as JSON lines
   to `~/.config/minion/audit.log` (mode 600; `--audit-log PATH`, or `--no-audit`).
+
+## Hardening details
+
+- Hub: at most 8 unauthenticated connections per source address and 1024 overall, 10 s
+  to finish the handshake, 4 MiB per message, 256 open channels per client.
+- Agent: at most 256 channels at once; commands don't inherit `MINION_*` variables;
+  background-job files live under the agent's `$HOME` and never fall back to `/tmp`.
+- Text reported by agents (hostname, OS, …) and error messages from peers are stripped of
+  control characters and length-capped before they are printed or handed to a model.
+- Files holding secrets (`config`, `hub.json`, keys) are refused if other users can read them.
 
 ## Behaviour notes
 

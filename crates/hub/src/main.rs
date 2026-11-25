@@ -51,6 +51,10 @@ struct Args {
     tls_cert: Option<String>,
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<String>,
+    /// Print the `minion init` line again. It is printed on the first start only, because
+    /// it contains both tokens and stdout often ends up in system logs.
+    #[arg(long)]
+    show_invite: bool,
     /// Release a host name pinned to an agent key (after reinstalling that agent), then exit.
     #[arg(long, value_name = "NAME")]
     unpin: Option<String>,
@@ -73,6 +77,7 @@ struct HubFile {
 
 impl HubFile {
     fn read(path: &Path) -> Result<Option<Self>> {
+        proto::check_private(path)?;
         match std::fs::read_to_string(path) {
             Ok(t) => Ok(Some(serde_json::from_str(&t).with_context(|| format!("parsing {}", path.display()))?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -101,6 +106,8 @@ impl HubFile {
 }
 
 struct Store {
+    /// The state file was created or its tokens changed on this start.
+    created: bool,
     path: PathBuf,
     hub_key: proto::e2e::Keypair,
     agent_token: String,
@@ -134,7 +141,8 @@ impl Store {
         if changed {
             f.write(&path)?;
         }
-        Ok(Self { path, hub_key, agent_token: f.agent_token, client_token: f.client_token, pins: Mutex::new(f.pins) })
+        Ok(Self {
+            created: changed, path, hub_key, agent_token: f.agent_token, client_token: f.client_token, pins: Mutex::new(f.pins) })
     }
 
     fn save_pins(&self, pins: &BTreeMap<String, String>) -> Result<()> {
@@ -217,6 +225,53 @@ impl State {
 }
 
 type Shared = Arc<Mutex<State>>;
+/// Slot held by a connection until it has authenticated (or failed to).
+struct Permit {
+    pending: Arc<Pending>,
+    ip: std::net::IpAddr,
+    _global: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct Pending(Mutex<HashMap<std::net::IpAddr, usize>>);
+
+impl Pending {
+    fn admit(self: &Arc<Self>, ip: std::net::IpAddr, global: &Arc<tokio::sync::Semaphore>) -> Option<Permit> {
+        let mut m = self.0.lock().unwrap();
+        let n = m.entry(ip).or_default();
+        if *n >= MAX_UNAUTHENTICATED_PER_IP {
+            return None;
+        }
+        let g = global.clone().try_acquire_owned().ok()?;
+        *n += 1;
+        Some(Permit { pending: self.clone(), ip, _global: g })
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut m = self.pending.0.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Connections that have not authenticated yet: per source address and in total. Keeps
+/// one source from exhausting the slots that legitimate agents and clients need.
+const MAX_UNAUTHENTICATED_PER_IP: usize = 8;
+const MAX_UNAUTHENTICATED: usize = 1024;
+/// Everything before authentication (TLS, websocket, link handshake, hello) must finish
+/// within this time.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+/// Largest websocket message accepted. Real messages stay under ~100 KB (output and
+/// stdin travel in 32 KB chunks); the cap stops a peer from making the hub buffer huge ones.
+const MAX_MESSAGE: usize = 4 << 20;
+/// Channels one client may have open at once.
+const MAX_CHANNELS_PER_CLIENT: usize = 256;
 /// Queue of plaintext JSON messages for one connection; its pump encrypts them.
 type Out = mpsc::UnboundedSender<Vec<u8>>;
 type Link = (LinkTx, LinkRx);
@@ -257,11 +312,19 @@ async fn main() -> Result<()> {
     print_setup(&args, &store, tls.is_some());
 
     let state: Shared = Arc::default();
+    // Bounds the memory and CPU strangers can tie up with connections that haven't
+    // authenticated yet (each holds a socket for up to ~20 s of handshake timeouts).
+    let unauthenticated = Arc::new(tokio::sync::Semaphore::new(MAX_UNAUTHENTICATED));
+    let pending: Arc<Pending> = Arc::default();
     loop {
         let (tcp, addr) = listener.accept().await?;
+        let Some(permit) = pending.admit(addr.ip(), &unauthenticated) else {
+            warn!(%addr, "too many unauthenticated connections; dropping");
+            continue;
+        };
         let (state, store, tls) = (state.clone(), store.clone(), tls.clone());
         tokio::spawn(async move {
-            if let Err(e) = accept(tcp, addr, state, store, tls).await {
+            if let Err(e) = accept(tcp, addr, state, store, tls, permit).await {
                 info!(%addr, "connection ended: {e:#}");
             }
         });
@@ -276,6 +339,16 @@ fn print_setup(args: &Args, store: &Store, tls: bool) {
         None if tls => format!("wss://<this-server-address>:{}", args.listen.port()),
         None => format!("<this-server-address>:{}", args.listen.port()),
     };
+    if !(store.created || args.show_invite) {
+        println!(
+            "\nminion-hub {} listening on {}{}\nstate: {}\n(run with --show-invite to print the `minion init` line again)\n",
+            proto::VERSION,
+            args.listen,
+            if tls { " with TLS" } else { "" },
+            store.path.display(),
+        );
+        return;
+    }
     let invite = proto::setup::Invite {
         hub_key: store.hub_key.public_b64(),
         client_token: store.client_token.clone(),
@@ -312,30 +385,39 @@ async fn accept(
     state: Shared,
     store: Arc<Store>,
     tls: Option<TlsAcceptor>,
+    permit: Permit,
 ) -> Result<()> {
     tcp.set_nodelay(true)?;
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_DEADLINE;
     match tls {
         Some(acc) => {
-            let s = tokio::time::timeout(Duration::from_secs(10), acc.accept(tcp)).await??;
-            serve(s, addr, state, store).await
+            let s = tokio::time::timeout_at(deadline, acc.accept(tcp)).await??;
+            serve(s, addr, state, store, permit, deadline).await
         }
-        None => serve(tcp, addr, state, store).await,
+        None => serve(tcp, addr, state, store, permit, deadline).await,
     }
 }
 
-async fn serve<S>(stream: S, addr: SocketAddr, state: Shared, store: Arc<Store>) -> Result<()>
+async fn serve<S>(
+    stream: S,
+    addr: SocketAddr,
+    state: Shared,
+    store: Arc<Store>,
+    permit: Permit,
+    deadline: tokio::time::Instant,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut ws = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::accept_async(stream),
-    )
-    .await??;
+    let cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE));
+    let mut ws =
+        tokio::time::timeout_at(deadline, tokio_tungstenite::accept_async_with_config(stream, Some(cfg))).await??;
 
     let (mut ltx, mut lrx) =
-        tokio::time::timeout(Duration::from_secs(10), proto::link::accept(&mut ws, &store.hub_key)).await??;
-    let hello = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout_at(deadline, proto::link::accept(&mut ws, &store.hub_key)).await??;
+    let hello = tokio::time::timeout_at(deadline, async {
         loop {
             let msg = ws.next().await.ok_or_else(|| anyhow!("closed before hello"))??;
             if let Some(h) = lrx.decode::<Hello>(&msg)? {
@@ -344,9 +426,17 @@ where
         }
     })
     .await??;
+    drop(permit); // authenticated below or rejected right away
 
     match hello {
-        Hello::Agent { token, name, info } => {
+        Hello::Agent { token, name, mut info } => {
+            // Shown to clients (and through MCP to a model): keep it printable and short.
+            info.hostname = proto::clean(&info.hostname, 64);
+            info.os = proto::clean(&info.os, 64);
+            info.arch = proto::clean(&info.arch, 16);
+            info.agent_version = proto::clean(&info.agent_version, 16);
+            info.proofs.truncate(16);
+            info.proofs.retain(|p| p.len() <= 64);
             if !ct_eq(&token, &store.agent_token) {
                 return reject(ws, &mut ltx, addr, "bad agent token").await;
             }
@@ -529,6 +619,13 @@ where
                 let gid = match st.by_client.get(&(id, chan)) {
                     Some(g) => *g,
                     None => {
+                        if st.by_client.keys().filter(|(c, _)| *c == id).count() >= MAX_CHANNELS_PER_CLIENT {
+                            send_json(&tx, &HubToClient::Closed {
+                                chan,
+                                reason: "too many open channels on this connection".into(),
+                            });
+                            return Ok(());
+                        }
                         let Some(agent_id) = st.agents.get(&host).map(|a| a.id) else {
                             send_json(&tx, &HubToClient::Closed {
                                 chan,
