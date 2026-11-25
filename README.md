@@ -13,7 +13,7 @@ the client (Claude, or you) talks to the hub too.
 |----------------|--------------------|------|
 | `minion-hub`   | a VPS with a public address | authenticates, keeps the host list, relays channels |
 | `minion-agent` | each server        | single static binary, no install; executes commands |
-| `minion`       | your machine       | CLI (MCP server mode comes in M3) |
+| `minion`       | your machine       | CLI, and MCP server for Claude Code (`minion mcp`) |
 
 ## Build
 
@@ -81,6 +81,26 @@ cat nginx.conf | minion exec web1 --stdin -- 'cat > /etc/nginx/nginx.conf'
 - No command executes before the handshake completes, so replayed traffic can't
   re-run anything.
 
+## Claude Code (MCP)
+
+```sh
+claude mcp add minion -- /path/to/minion mcp          # this project only
+claude mcp add -s user minion -- /path/to/minion mcp  # all projects
+```
+It reads the same `~/.config/minion/config`. Tools:
+
+| Tool | What it does |
+|------|--------------|
+| `list_hosts` | connected servers, OS, arch, uid, key status |
+| `exec` | run a shell command; exit code + stdout/stderr (long output keeps the first 8 KB and last 24 KB) |
+| `read_file` | text file with line numbers, `offset` / `limit` in lines |
+| `write_file` | create/overwrite; an existing file keeps owner and mode; optional `mode`, `make_dirs` |
+| `edit_file` | exact string replacement (must be unique unless `replace_all`) |
+| `job_start` / `job_status` / `job_list` / `job_kill` | background commands that outlive the call and disconnects; state in `$HOME/.minion-jobs/` on the server |
+
+File and job tools are small shell scripts run through `exec`, so they need nothing extra
+on the server beyond POSIX `sh`, `sed`, `wc`, `tail` (busybox is enough).
+
 ### Self-signed hub certificate
 
 rustls refuses a certificate that is its own CA, so make a CA plus a leaf:
@@ -106,6 +126,6 @@ Hub uses `cert.pem`/`key.pem`; agents and clients pass `--ca ca.pem`.
 
 - [x] **M1** hub routing, agent register/reconnect, CLI `hosts` / `exec`, TLS, static builds
 - [x] **M2** end-to-end encryption client↔agent (hub only relays ciphertext), per-agent keys
-- [ ] **M3** MCP server mode (`minion mcp`): list_hosts, exec, read/write file, background jobs
+- [x] **M3** MCP server mode (`minion mcp`): list_hosts, exec, read/write/edit file, background jobs
 - [ ] **M4** deny list for obvious accidents, audit log on the agent
 - [ ] **M5** install script, optional systemd unit

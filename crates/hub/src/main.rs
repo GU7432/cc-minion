@@ -280,11 +280,10 @@ where
         let mut st = state.lock().unwrap();
         match msg {
             AgentToHub::ToClient { chan, payload } => {
-                if let Some(r) = st.routes.get(&chan).filter(|r| r.agent_id == id) {
-                    if let Some(ctx) = st.clients.get(&r.client_id) {
+                if let Some(r) = st.routes.get(&chan).filter(|r| r.agent_id == id)
+                    && let Some(ctx) = st.clients.get(&r.client_id) {
                         send_json(ctx, &HubToClient::FromAgent { chan: r.client_chan, payload });
                     }
-                }
             }
             AgentToHub::Close { chan } => {
                 if st.routes.get(&chan).is_some_and(|r| r.agent_id == id) {
@@ -313,11 +312,10 @@ fn drop_agent_routes(st: &mut State, name: &str, agent_id: u64, reason: &str) {
         .map(|(g, _)| *g)
         .collect();
     for g in gids {
-        if let Some(r) = st.remove_route(g) {
-            if let Some(ctx) = st.clients.get(&r.client_id) {
+        if let Some(r) = st.remove_route(g)
+            && let Some(ctx) = st.clients.get(&r.client_id) {
                 send_json(ctx, &HubToClient::Closed { chan: r.client_chan, reason: reason.into() });
             }
-        }
     }
 }
 
@@ -408,9 +406,8 @@ where
 }
 
 fn close_toward_agent(st: &mut State, gid: u64) {
-    if let Some(r) = st.remove_route(gid) {
-        if let Some(a) = st.agents.get(&r.agent_name).filter(|a| a.id == r.agent_id) {
+    if let Some(r) = st.remove_route(gid)
+        && let Some(a) = st.agents.get(&r.agent_name).filter(|a| a.id == r.agent_id) {
             send_json(&a.tx, &HubToAgent::Closed { chan: gid });
         }
-    }
 }
