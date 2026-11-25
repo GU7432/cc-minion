@@ -1,0 +1,416 @@
+//! minion-hub: the relay that agents and clients both dial out to.
+//!
+//! It authenticates connections, keeps the table of connected agents, and forwards
+//! channel payloads between a client and an agent without looking inside them.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Parser;
+use futures_util::{SinkExt, StreamExt};
+use proto::{
+    AgentToHub, ClientToHub, Hello, HostEntry, HostInfo, HubToAgent, HubToClient, Welcome, ct_eq,
+};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{info, warn};
+
+#[derive(Parser)]
+#[command(version, about = "minion relay hub")]
+struct Args {
+    /// Address to listen on.
+    #[arg(long, env = "MINION_LISTEN", default_value = "0.0.0.0:8443")]
+    listen: SocketAddr,
+    /// Token agents must present to register.
+    #[arg(long, env = "MINION_AGENT_TOKEN", hide_env_values = true)]
+    agent_token: String,
+    /// Token clients (Claude / CLI) must present.
+    #[arg(long, env = "MINION_CLIENT_TOKEN", hide_env_values = true)]
+    client_token: String,
+    /// PEM certificate chain. Without --tls-cert/--tls-key the hub speaks plain ws://
+    /// (only for local testing, or behind a TLS-terminating reverse proxy).
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<String>,
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<String>,
+}
+
+struct AgentConn {
+    id: u64,
+    tx: mpsc::UnboundedSender<Message>,
+    info: HostInfo,
+    addr: SocketAddr,
+    since: Instant,
+}
+
+struct Route {
+    client_id: u64,
+    client_chan: u64,
+    agent_name: String,
+    agent_id: u64,
+}
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    agents: HashMap<String, AgentConn>,
+    clients: HashMap<u64, mpsc::UnboundedSender<Message>>,
+    /// hub-wide channel id -> route
+    routes: HashMap<u64, Route>,
+    /// (client id, client's chan id) -> hub-wide channel id
+    by_client: HashMap<(u64, u64), u64>,
+}
+
+impl State {
+    fn alloc(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn remove_route(&mut self, gid: u64) -> Option<Route> {
+        let r = self.routes.remove(&gid)?;
+        self.by_client.remove(&(r.client_id, r.client_chan));
+        Some(r)
+    }
+}
+
+type Shared = Arc<Mutex<State>>;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let args = Arc::new(Args::parse());
+    if args.agent_token.len() < 16 || args.client_token.len() < 16 {
+        bail!("tokens must be at least 16 characters");
+    }
+    if args.agent_token == args.client_token {
+        bail!("agent token and client token must differ");
+    }
+
+    let tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(c), Some(k)) => Some(load_tls(c, k)?),
+        _ => {
+            warn!("TLS disabled: serving plain ws:// (use only locally or behind a TLS proxy)");
+            None
+        }
+    };
+
+    let listener = TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("binding {}", args.listen))?;
+    info!(listen = %args.listen, tls = tls.is_some(), "minion-hub {} up", proto::VERSION);
+
+    let state: Shared = Arc::default();
+    loop {
+        let (tcp, addr) = listener.accept().await?;
+        let (state, args, tls) = (state.clone(), args.clone(), tls.clone());
+        tokio::spawn(async move {
+            if let Err(e) = accept(tcp, addr, state, args, tls).await {
+                info!(%addr, "connection ended: {e:#}");
+            }
+        });
+    }
+}
+
+fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor> {
+    let certs = CertificateDer::pem_file_iter(cert)
+        .with_context(|| format!("reading {cert}"))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key).with_context(|| format!("reading {key}"))?;
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
+async fn accept(
+    tcp: TcpStream,
+    addr: SocketAddr,
+    state: Shared,
+    args: Arc<Args>,
+    tls: Option<TlsAcceptor>,
+) -> Result<()> {
+    tcp.set_nodelay(true)?;
+    match tls {
+        Some(acc) => {
+            let s = tokio::time::timeout(Duration::from_secs(10), acc.accept(tcp)).await??;
+            serve(s, addr, state, args).await
+        }
+        None => serve(tcp, addr, state, args).await,
+    }
+}
+
+async fn serve<S>(stream: S, addr: SocketAddr, state: Shared, args: Arc<Args>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut ws = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::accept_async(stream),
+    )
+    .await??;
+
+    let hello = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = ws.next().await.ok_or_else(|| anyhow!("closed before hello"))??;
+            if let Some(h) = proto::ws::decode::<Hello>(&msg)? {
+                return Ok::<_, anyhow::Error>(h);
+            }
+        }
+    })
+    .await??;
+
+    match hello {
+        Hello::Agent { token, name, info } => {
+            if !ct_eq(&token, &args.agent_token) {
+                return reject(ws, addr, "bad agent token").await;
+            }
+            if name.is_empty() || name.len() > 64 || !name.chars().all(valid_name_char) {
+                return reject(ws, addr, "host name must be 1-64 chars of [A-Za-z0-9._-]").await;
+            }
+            ws.send(proto::ws::encode(&Welcome::Ok { hub_version: proto::VERSION.into() }))
+                .await?;
+            run_agent(ws, addr, name, info, state).await
+        }
+        Hello::Client { token } => {
+            if !ct_eq(&token, &args.client_token) {
+                return reject(ws, addr, "bad client token").await;
+            }
+            ws.send(proto::ws::encode(&Welcome::Ok { hub_version: proto::VERSION.into() }))
+                .await?;
+            run_client(ws, addr, state).await
+        }
+    }
+}
+
+fn valid_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+async fn reject<S>(mut ws: WebSocketStream<S>, addr: SocketAddr, reason: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    warn!(%addr, "rejected: {reason}");
+    // Slow down token guessing a little.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    ws.send(proto::ws::encode(&Welcome::Rejected { reason: reason.into() })).await?;
+    let _ = ws.close(None).await;
+    Ok(())
+}
+
+/// Drive one websocket: frames from `rx` go out, incoming frames go to `on_msg`.
+/// Sends keepalive pings and drops the link after `IDLE_TIMEOUT_SECS` of silence.
+async fn pump<S, F>(
+    ws: WebSocketStream<S>,
+    mut rx: mpsc::UnboundedReceiver<Message>,
+    mut on_msg: F,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(Message) -> Result<()>,
+{
+    let (mut sink, mut stream) = ws.split();
+    let mut ping = tokio::time::interval(Duration::from_secs(proto::PING_INTERVAL_SECS));
+    let idle = Duration::from_secs(proto::IDLE_TIMEOUT_SECS);
+    let mut last_seen = Instant::now();
+    loop {
+        tokio::select! {
+            out = rx.recv() => match out {
+                Some(m) => sink.send(m).await?,
+                None => return Ok(()), // replaced or shut down
+            },
+            inc = stream.next() => {
+                let m = inc.ok_or_else(|| anyhow!("closed"))??;
+                last_seen = Instant::now();
+                if let Message::Close(_) = m { return Ok(()); }
+                on_msg(m)?;
+            }
+            _ = ping.tick() => {
+                if last_seen.elapsed() > idle { bail!("idle timeout"); }
+                sink.send(Message::Ping(Default::default())).await?;
+            }
+        }
+    }
+}
+
+fn send_json<T: proto::serde::Serialize>(tx: &mpsc::UnboundedSender<Message>, msg: &T) {
+    let _ = tx.send(proto::ws::encode(msg));
+}
+
+async fn run_agent<S>(
+    ws: WebSocketStream<S>,
+    addr: SocketAddr,
+    name: String,
+    info: HostInfo,
+    state: Shared,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (tx, rx) = mpsc::unbounded_channel();
+    let id = {
+        let mut st = state.lock().unwrap();
+        let id = st.alloc();
+        let conn = AgentConn { id, tx, info: info.clone(), addr, since: Instant::now() };
+        if let Some(old) = st.agents.insert(name.clone(), conn) {
+            warn!(host = %name, old = %old.addr, "replacing existing agent with same name");
+            drop_agent_routes(&mut st, &name, old.id, "agent reconnected");
+        }
+        id
+    };
+    info!(host = %name, %addr, hostname = %info.hostname, uid = info.uid, "agent online");
+
+    let res = pump(ws, rx, |m| {
+        let Some(msg) = proto::ws::decode::<AgentToHub>(&m)? else { return Ok(()) };
+        let mut st = state.lock().unwrap();
+        match msg {
+            AgentToHub::ToClient { chan, payload } => {
+                if let Some(r) = st.routes.get(&chan).filter(|r| r.agent_id == id) {
+                    if let Some(ctx) = st.clients.get(&r.client_id) {
+                        send_json(ctx, &HubToClient::FromAgent { chan: r.client_chan, payload });
+                    }
+                }
+            }
+            AgentToHub::Close { chan } => {
+                if st.routes.get(&chan).is_some_and(|r| r.agent_id == id) {
+                    st.remove_route(chan);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+
+    let mut st = state.lock().unwrap();
+    if st.agents.get(&name).is_some_and(|a| a.id == id) {
+        st.agents.remove(&name);
+        drop_agent_routes(&mut st, &name, id, "agent disconnected");
+        info!(host = %name, "agent offline");
+    }
+    res
+}
+
+fn drop_agent_routes(st: &mut State, name: &str, agent_id: u64, reason: &str) {
+    let gids: Vec<u64> = st
+        .routes
+        .iter()
+        .filter(|(_, r)| r.agent_name == name && r.agent_id == agent_id)
+        .map(|(g, _)| *g)
+        .collect();
+    for g in gids {
+        if let Some(r) = st.remove_route(g) {
+            if let Some(ctx) = st.clients.get(&r.client_id) {
+                send_json(ctx, &HubToClient::Closed { chan: r.client_chan, reason: reason.into() });
+            }
+        }
+    }
+}
+
+async fn run_client<S>(ws: WebSocketStream<S>, addr: SocketAddr, state: Shared) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (tx, rx) = mpsc::unbounded_channel();
+    let id = {
+        let mut st = state.lock().unwrap();
+        let id = st.alloc();
+        st.clients.insert(id, tx.clone());
+        id
+    };
+    info!(%addr, client = id, "client connected");
+
+    let res = pump(ws, rx, |m| {
+        let Some(msg) = proto::ws::decode::<ClientToHub>(&m)? else { return Ok(()) };
+        let mut st = state.lock().unwrap();
+        match msg {
+            ClientToHub::ListHosts { req } => {
+                let mut hosts: Vec<HostEntry> = st
+                    .agents
+                    .iter()
+                    .map(|(n, a)| HostEntry {
+                        name: n.clone(),
+                        info: a.info.clone(),
+                        remote_addr: a.addr.to_string(),
+                        connected_secs: a.since.elapsed().as_secs(),
+                    })
+                    .collect();
+                hosts.sort_by(|a, b| a.name.cmp(&b.name));
+                send_json(&tx, &HubToClient::Hosts { req, hosts });
+            }
+            ClientToHub::ToAgent { host, chan, payload } => {
+                let gid = match st.by_client.get(&(id, chan)) {
+                    Some(g) => *g,
+                    None => {
+                        let Some(agent_id) = st.agents.get(&host).map(|a| a.id) else {
+                            send_json(&tx, &HubToClient::Closed {
+                                chan,
+                                reason: format!("host '{host}' is not connected"),
+                            });
+                            return Ok(());
+                        };
+                        let g = st.alloc();
+                        st.routes.insert(g, Route {
+                            client_id: id,
+                            client_chan: chan,
+                            agent_name: host.clone(),
+                            agent_id,
+                        });
+                        st.by_client.insert((id, chan), g);
+                        g
+                    }
+                };
+                let r = &st.routes[&gid];
+                if r.agent_name != host {
+                    send_json(&tx, &HubToClient::Closed {
+                        chan,
+                        reason: "channel already bound to another host".into(),
+                    });
+                    return Ok(());
+                }
+                if let Some(a) = st.agents.get(&host) {
+                    send_json(&a.tx, &HubToAgent::FromClient { chan: gid, payload });
+                }
+            }
+            ClientToHub::Close { chan } => {
+                if let Some(g) = st.by_client.get(&(id, chan)).copied() {
+                    close_toward_agent(&mut st, g);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+
+    let mut st = state.lock().unwrap();
+    st.clients.remove(&id);
+    let gids: Vec<u64> =
+        st.routes.iter().filter(|(_, r)| r.client_id == id).map(|(g, _)| *g).collect();
+    for g in gids {
+        close_toward_agent(&mut st, g);
+    }
+    info!(%addr, client = id, "client disconnected");
+    res
+}
+
+fn close_toward_agent(st: &mut State, gid: u64) {
+    if let Some(r) = st.remove_route(gid) {
+        if let Some(a) = st.agents.get(&r.agent_name).filter(|a| a.id == r.agent_id) {
+            send_json(&a.tx, &HubToAgent::Closed { chan: gid });
+        }
+    }
+}

@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["crates/proto", "crates/hub", "crates/agent", "crates/minion"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
