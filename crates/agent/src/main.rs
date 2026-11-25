@@ -87,6 +87,7 @@ static SESSION_OK: AtomicBool = AtomicBool::new(false);
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -312,15 +313,21 @@ async fn channel(chan: u64, mut rx: mpsc::UnboundedReceiver<Inbound>, out: &mpsc
                 }
                 Some(Inbound::Closed) => {
                     // Client cancelled or disconnected: kill the command.
+                    // `stdin_tx` stays alive until we return, i.e. until the process is dead:
+                    // EOF only ever comes from an authenticated StdinEnd, so a hub that drops
+                    // the last chunks and closes the channel can't make `cat > file` write a
+                    // truncated file.
                     cancel.notify_one();
                     inbound_open = false;
-                    stdin_tx = None;
                     if resp_tx.is_some() { return; } // never started
                 }
                 None => {
-                    // Our hub link dropped: let the command finish, output is lost.
+                    // Our hub link dropped. A command whose stdin was complete keeps running
+                    // (its output is lost); one still waiting for stdin is killed.
+                    if stdin_tx.is_some() {
+                        cancel.notify_one();
+                    }
                     inbound_open = false;
-                    stdin_tx = None;
                     if resp_tx.is_some() { return; }
                 }
             },

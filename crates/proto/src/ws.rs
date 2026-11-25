@@ -16,6 +16,7 @@ pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// For `wss://` the bundled Mozilla roots are trusted, plus every certificate in
 /// `extra_ca_pem` if given (for a hub with a self-signed / private CA certificate).
 pub async fn connect(url: &str, extra_ca_pem: Option<&str>) -> Result<Ws> {
+    let url = &crate::normalize_hub_url(url);
     let connector = if url.starts_with("wss://") {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

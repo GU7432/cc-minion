@@ -276,6 +276,27 @@ async fn script(conf: &Conf, host: &str, cmd: String, stdin: Option<Vec<u8>>, ca
     Ok(r)
 }
 
+/// Shell script that writes stdin to `path`. The content goes to a temp file first and
+/// is copied over the target only once stdin ended normally, so an interrupted transfer
+/// never leaves a half-written file. Copying (rather than renaming) keeps an existing
+/// file's owner and permissions. The temp file lives in $TMPDIR, not next to the target,
+/// because directories like /etc/sudoers.d or /etc/cron.d act on every file they contain.
+fn write_script(path: &str, make_dirs: bool, mode: Option<&str>) -> String {
+    let mut s = format!("f={}\n", sq(path));
+    s += "t=$(mktemp) || exit 1\n";
+    s += "trap 'rm -f \"$t\"' EXIT\n";
+    s += "trap 'exit 1' INT TERM HUP\n";
+    s += "cat > \"$t\" || exit 1\n";
+    if make_dirs {
+        s += "mkdir -p \"$(dirname \"$f\")\" || exit 1\n";
+    }
+    s += "cat \"$t\" > \"$f\" || exit 1\n";
+    if let Some(m) = mode {
+        s += &format!("chmod {m} \"$f\"\n");
+    }
+    s
+}
+
 fn describe(o: &Outcome) -> String {
     let secs = Duration::from_millis(o.duration_ms).as_secs_f64();
     if o.timed_out {
@@ -363,17 +384,12 @@ async fn call(name: &str, args: &Value, conf: &Conf) -> Result<String> {
         "write_file" => {
             let (host, path) = (s(args, "host")?, abs_path(args)?);
             let content = s(args, "content")?;
-            let mut cmd = format!("f={}; ", sq(path));
-            if opt_b(args, "make_dirs") {
-                cmd += "mkdir -p \"$(dirname \"$f\")\" && ";
-            }
-            cmd += "cat > \"$f\"";
-            if let Some(mode) = opt_s(args, "mode") {
-                if !(3..=4).contains(&mode.len()) || !mode.chars().all(|c| ('0'..='7').contains(&c)) {
+            let mode = opt_s(args, "mode");
+            if let Some(m) = mode
+                && (!(3..=4).contains(&m.len()) || !m.chars().all(|c| ('0'..='7').contains(&c))) {
                     bail!("mode must be octal like 0644");
                 }
-                cmd += &format!(" && chmod {mode} \"$f\"");
-            }
+            let cmd = write_script(path, opt_b(args, "make_dirs"), mode);
             script(conf, host, cmd, Some(content.as_bytes().to_vec()), (4096, 4096)).await?;
             Ok(format!("Wrote {} bytes to {host}:{path}", content.len()))
         }
@@ -400,8 +416,7 @@ async fn call(name: &str, args: &Value, conf: &Conf) -> Result<String> {
                 _ => bail!("old_string occurs {n} times in {path}; add context to make it unique or set replace_all"),
             }
             let updated = if replace_all { text.replace(old, new) } else { text.replacen(old, new, 1) };
-            let write = format!("cat > {}", sq(path));
-            script(conf, host, write, Some(updated.into_bytes()), (4096, 4096)).await?;
+            script(conf, host, write_script(path, false, None), Some(updated.into_bytes()), (4096, 4096)).await?;
             Ok(format!("Replaced {} occurrence(s) in {host}:{path}", if replace_all { n } else { 1 }))
         }
 

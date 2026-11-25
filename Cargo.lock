@@ -747,6 +747,7 @@ dependencies = [
  "anyhow",
  "base64",
  "futures-util",
+ "getrandom 0.4.3",
  "rustls",
  "rustls-pki-types",
  "serde",

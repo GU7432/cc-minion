@@ -3,8 +3,9 @@
 //! It authenticates connections, keeps the table of connected agents, and forwards
 //! channel payloads between a client and an agent without looking inside them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,23 +25,145 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 #[derive(Parser)]
-#[command(version, about = "minion relay hub")]
+#[command(version, about = "minion relay hub. Just run it: tokens are generated on first start.")]
 struct Args {
     /// Address to listen on.
     #[arg(long, env = "MINION_LISTEN", default_value = "0.0.0.0:8443")]
     listen: SocketAddr,
-    /// Token agents must present to register.
+    /// Token agents must present (default: generated once, kept in the state file).
     #[arg(long, env = "MINION_AGENT_TOKEN", hide_env_values = true)]
-    agent_token: String,
-    /// Token clients (Claude / CLI) must present.
+    agent_token: Option<String>,
+    /// Token clients must present (default: generated once, kept in the state file).
     #[arg(long, env = "MINION_CLIENT_TOKEN", hide_env_values = true)]
-    client_token: String,
-    /// PEM certificate chain. Without --tls-cert/--tls-key the hub speaks plain ws://
-    /// (only for local testing, or behind a TLS-terminating reverse proxy).
+    client_token: Option<String>,
+    /// State file: tokens and host-name -> agent-key pins.
+    /// [default: ~/.config/minion/hub.json]
+    #[arg(long, env = "MINION_HUB_STATE")]
+    state: Option<PathBuf>,
+    /// How agents/clients reach this hub (host:port or URL); only used in the
+    /// printed setup commands.
+    #[arg(long)]
+    public_addr: Option<String>,
+    /// Optional TLS. Not needed for security: commands are end-to-end encrypted between
+    /// client and agent either way. TLS additionally hides tokens and host names.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<String>,
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<String>,
+    /// Release a host name pinned to an agent key (after reinstalling that agent), then exit.
+    #[arg(long, value_name = "NAME")]
+    unpin: Option<String>,
+}
+
+// ------------------------------------------------------------------ persistent state
+
+#[derive(Default, proto::serde::Serialize, proto::serde::Deserialize)]
+#[serde(crate = "proto::serde")]
+struct HubFile {
+    agent_token: String,
+    client_token: String,
+    /// host name -> agent public key, fixed at first registration
+    #[serde(default)]
+    pins: BTreeMap<String, String>,
+}
+
+impl HubFile {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(t) => Ok(Some(serde_json::from_str(&t).with_context(|| format!("parsing {}", path.display()))?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = path.with_extension("tmp");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+struct Store {
+    path: PathBuf,
+    agent_token: String,
+    client_token: String,
+    pins: Mutex<BTreeMap<String, String>>,
+}
+
+impl Store {
+    fn open(path: PathBuf, agent_token: Option<String>, client_token: Option<String>) -> Result<Self> {
+        let mut f = HubFile::read(&path)?.unwrap_or_default();
+        let mut changed = false;
+        for (slot, flag) in [(&mut f.agent_token, agent_token), (&mut f.client_token, client_token)] {
+            match flag {
+                Some(t) if *slot != t => { *slot = t; changed = true; }
+                Some(_) => {}
+                None if slot.is_empty() => { *slot = proto::random_hex(24); changed = true; }
+                None => {}
+            }
+        }
+        if f.agent_token.len() < 16 || f.client_token.len() < 16 {
+            bail!("tokens must be at least 16 characters");
+        }
+        if f.agent_token == f.client_token {
+            bail!("agent token and client token must differ");
+        }
+        if changed {
+            f.write(&path)?;
+        }
+        Ok(Self { path, agent_token: f.agent_token, client_token: f.client_token, pins: Mutex::new(f.pins) })
+    }
+
+    fn save_pins(&self, pins: &BTreeMap<String, String>) -> Result<()> {
+        let mut f = HubFile::read(&self.path)?.unwrap_or_default();
+        f.agent_token.clone_from(&self.agent_token);
+        f.client_token.clone_from(&self.client_token);
+        f.pins = pins.clone();
+        f.write(&self.path)
+    }
+
+    /// A host name belongs to the first agent key that registers it, so a leaked agent
+    /// token can't be used to take over an existing host's name.
+    fn check_pin(&self, name: &str, key: &str) -> Result<(), String> {
+        if proto::e2e::parse_pubkey(key).is_err() {
+            return Err("malformed agent public key".into());
+        }
+        let mut pins = self.pins.lock().unwrap();
+        if pins.get(name).is_some_and(|k| k != key) {
+            // Pick up a manual `--unpin` done while we were running.
+            if let Ok(Some(f)) = HubFile::read(&self.path) {
+                *pins = f.pins;
+            }
+        }
+        match pins.get(name) {
+            Some(k) if k == key => Ok(()),
+            Some(_) => Err(format!(
+                "host name '{name}' is registered to a different agent key. If this agent was \
+                 reinstalled, run on the hub: minion-hub --unpin {name}"
+            )),
+            None => {
+                pins.insert(name.to_string(), key.to_string());
+                if let Err(e) = self.save_pins(&pins) {
+                    warn!("saving pins: {e:#}");
+                }
+                info!(host = name, "pinned host name to agent key {}", proto::e2e::fingerprint(key));
+                Ok(())
+            }
+        }
+    }
 }
 
 struct AgentConn {
@@ -87,41 +210,68 @@ type Shared = Arc<Mutex<State>>;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let args = Arc::new(Args::parse());
-    if args.agent_token.len() < 16 || args.client_token.len() < 16 {
-        bail!("tokens must be at least 16 characters");
-    }
-    if args.agent_token == args.client_token {
-        bail!("agent token and client token must differ");
+    let args = Args::parse();
+    let state_path = match &args.state {
+        Some(p) => p.clone(),
+        None => proto::config_dir()?.join("hub.json"),
+    };
+
+    if let Some(name) = &args.unpin {
+        let mut f = HubFile::read(&state_path)?.ok_or_else(|| anyhow!("no state file at {}", state_path.display()))?;
+        if f.pins.remove(name).is_none() {
+            bail!("'{name}' is not pinned");
+        }
+        f.write(&state_path)?;
+        println!("unpinned '{name}'; the next agent registering that name claims it");
+        return Ok(());
     }
 
+    let store = Arc::new(Store::open(state_path, args.agent_token.clone(), args.client_token.clone())?);
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(c), Some(k)) => Some(load_tls(c, k)?),
-        _ => {
-            warn!("TLS disabled: serving plain ws:// (use only locally or behind a TLS proxy)");
-            None
-        }
+        _ => None,
     };
 
     let listener = TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
-    info!(listen = %args.listen, tls = tls.is_some(), "minion-hub {} up", proto::VERSION);
+    print_setup(&args, &store, tls.is_some());
 
     let state: Shared = Arc::default();
     loop {
         let (tcp, addr) = listener.accept().await?;
-        let (state, args, tls) = (state.clone(), args.clone(), tls.clone());
+        let (state, store, tls) = (state.clone(), store.clone(), tls.clone());
         tokio::spawn(async move {
-            if let Err(e) = accept(tcp, addr, state, args, tls).await {
+            if let Err(e) = accept(tcp, addr, state, store, tls).await {
                 info!(%addr, "connection ended: {e:#}");
             }
         });
     }
+}
+
+fn print_setup(args: &Args, store: &Store, tls: bool) {
+    let scheme = if tls { "wss" } else { "ws" };
+    let hub = match &args.public_addr {
+        Some(a) if a.contains("://") => a.clone(),
+        Some(a) => format!("{scheme}://{a}"),
+        None => format!("{scheme}://<this-server-address>:{}", args.listen.port()),
+    };
+    println!(
+        "\nminion-hub {} listening on {}{} (state: {})\n\n\
+         On your machine (client), once:\n    minion init {hub} {}\n\n\
+         On each server (agent):\n    sudo ./minion-agent --hub {hub} --token {} --allow <output of `minion key`>\n",
+        proto::VERSION,
+        args.listen,
+        if tls { " with TLS" } else { "" },
+        store.path.display(),
+        store.client_token,
+        store.agent_token,
+    );
 }
 
 fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor> {
@@ -141,20 +291,20 @@ async fn accept(
     tcp: TcpStream,
     addr: SocketAddr,
     state: Shared,
-    args: Arc<Args>,
+    store: Arc<Store>,
     tls: Option<TlsAcceptor>,
 ) -> Result<()> {
     tcp.set_nodelay(true)?;
     match tls {
         Some(acc) => {
             let s = tokio::time::timeout(Duration::from_secs(10), acc.accept(tcp)).await??;
-            serve(s, addr, state, args).await
+            serve(s, addr, state, store).await
         }
-        None => serve(tcp, addr, state, args).await,
+        None => serve(tcp, addr, state, store).await,
     }
 }
 
-async fn serve<S>(stream: S, addr: SocketAddr, state: Shared, args: Arc<Args>) -> Result<()>
+async fn serve<S>(stream: S, addr: SocketAddr, state: Shared, store: Arc<Store>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -176,18 +326,21 @@ where
 
     match hello {
         Hello::Agent { token, name, info } => {
-            if !ct_eq(&token, &args.agent_token) {
+            if !ct_eq(&token, &store.agent_token) {
                 return reject(ws, addr, "bad agent token").await;
             }
             if name.is_empty() || name.len() > 64 || !name.chars().all(valid_name_char) {
                 return reject(ws, addr, "host name must be 1-64 chars of [A-Za-z0-9._-]").await;
+            }
+            if let Err(reason) = store.check_pin(&name, &info.pubkey) {
+                return reject(ws, addr, &reason).await;
             }
             ws.send(proto::ws::encode(&Welcome::Ok { hub_version: proto::VERSION.into() }))
                 .await?;
             run_agent(ws, addr, name, info, state).await
         }
         Hello::Client { token } => {
-            if !ct_eq(&token, &args.client_token) {
+            if !ct_eq(&token, &store.client_token) {
                 return reject(ws, addr, "bad client token").await;
             }
             ws.send(proto::ws::encode(&Welcome::Ok { hub_version: proto::VERSION.into() }))

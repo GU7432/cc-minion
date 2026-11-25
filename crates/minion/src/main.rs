@@ -63,6 +63,13 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Save hub address and client token (as printed by minion-hub) to the config file,
+    /// create this client's key and check the connection.
+    Init {
+        /// Hub address, e.g. 203.0.113.5:8443 or ws://hub.example.com:8443
+        hub: String,
+        token: String,
+    },
     /// Run as an MCP server on stdio (for Claude Code: `claude mcp add minion -- minion mcp`).
     Mcp,
     /// Print this client's public key (pass it to `minion-agent --allow`).
@@ -107,6 +114,30 @@ async fn run(cli: Cli) -> Result<u8> {
             }
             kh.save()?;
             eprintln!("forgot {host}");
+            Ok(0)
+        }
+        Cmd::Init { ref hub, ref token } => {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let hub = proto::normalize_hub_url(hub);
+            let dir = proto::config_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("config");
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            writeln!(f, "hub = {hub}\ntoken = {}", token.trim())?;
+            eprintln!("wrote {}", path.display());
+            let key = client::client_key()?.public_b64();
+            let conf = Conf::load(None, None, cli.ca.clone())?;
+            match Client::connect(&conf).await {
+                Ok(mut c) => eprintln!("hub reachable, {} host(s) connected", c.hosts().await?.len()),
+                Err(e) => eprintln!("warning: could not reach the hub yet: {e:#}"),
+            }
+            println!("\nStart agents with:  --allow {key}");
             Ok(0)
         }
         Cmd::Mcp => {

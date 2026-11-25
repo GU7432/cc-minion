@@ -166,3 +166,15 @@ pub fn config_dir() -> anyhow::Result<std::path::PathBuf> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
     Ok(std::path::PathBuf::from(home).join(".config/minion"))
 }
+
+/// `n` random bytes from the OS CSPRNG, hex encoded.
+pub fn random_hex(n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    getrandom::fill(&mut buf).expect("OS random number generator unavailable");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Accept `host:port` as shorthand for `ws://host:port`.
+pub fn normalize_hub_url(url: &str) -> String {
+    if url.contains("://") { url.to_string() } else { format!("ws://{url}") }
+}
