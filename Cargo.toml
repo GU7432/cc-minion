@@ -1,6 +1,19 @@
-[workspace]
-resolver = "3"
-members = ["crates/proto", "crates/hub", "crates/agent", "crates/minion"]
+[package]
+name = "minion"
+version = "0.2.0"
+edition = "2024"
+description = "Let Claude run root commands on servers through a master/agent link"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+getrandom = "0.4.3"
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+snow = { version = "0.10.0", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+tokio = { version = "1.54.1", features = ["full"] }
 
 [profile.release]
 opt-level = 3

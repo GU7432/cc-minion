@@ -1,10 +1,5 @@
-# Static musl builds: ring's C code is compiled with clang, linking is done by rust-lld,
-# so no musl cross toolchain needs to be installed.
+# Static musl builds (pure Rust, no C toolchain needed; rust-lld links the ARM build):
 #   cargo build --release --target x86_64-unknown-linux-musl
 #   cargo build --release --target aarch64-unknown-linux-musl
-[env]
-CC_x86_64_unknown_linux_musl = "clang"
-CC_aarch64_unknown_linux_musl = "clang"
-
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
