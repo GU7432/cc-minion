@@ -1,13 +1,13 @@
 [package]
 name = "minion"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Let Claude run root commands on servers through a master/agent link"
+description = "Let Claude run root commands on a server you set up on the fly"
 
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
-clap = { version = "4.6.10", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.3"
 libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }

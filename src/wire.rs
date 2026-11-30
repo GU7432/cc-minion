@@ -1,18 +1,22 @@
-//! Everything that crosses the network between master and agent: the join code, the
+//! Everything that crosses the network between `minion exec` and the agent: the access code, the
 //! encrypted handshake, framing and the messages.
 //!
-//! Crypto: Noise `NKpsk2_25519_ChaChaPoly_BLAKE2s`.
-//! - The agent knows the master's public key (from the join code), so it can tell the
-//!   real master from an impostor.
-//! - The master knows the agent only by the 32-byte pre-shared key (PSK) it put into that
-//!   agent's join code; completing the handshake proves the agent holds the code.
+//! The client dials; the agent listens; one connection per command. Crypto: Noise `NKpsk0_25519_ChaChaPoly_BLAKE2s`.
+//! - The client knows the agent's public key (from the access code), so it can tell the
+//!   real agent from an impostor.
+//! - The access code also holds a 32-byte pre-shared key (PSK), mixed in from the first
+//!   message on: the agent doesn't answer anyone who lacks the code.
+//! - A recorded first message can be replayed, but the replayer can't derive the session
+//!   keys, so the agent trusts a connection only once a later message decrypts.
 //! - Fresh ephemeral keys per connection give forward secrecy; the PSK keeps recorded
 //!   traffic safe even if X25519 is broken later.
 //!
 //! Framing on the TCP stream: `u32 length || body`; a body is one or more
 //! `u16 length || Noise message` chunks whose plaintexts concatenate into one JSON message.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -20,17 +24,22 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snow::StatelessTransportState;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PARAMS: &str = "Noise_NKpsk2_25519_ChaChaPoly_BLAKE2s";
-const PROLOGUE: &[u8] = b"minion/2";
+const PARAMS: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
+const PROLOGUE: &[u8] = b"minion/3";
 const NOISE_MAX: usize = 65535;
 const PLAIN_MAX: usize = NOISE_MAX - 16;
-/// Largest frame either side accepts.
-pub const FRAME_MAX: usize = 4 << 20;
+/// Port agents listen on by default.
+pub const PORT: u16 = 8443;
+/// Largest frame accepted from a peer that has not proven it holds the access code.
+pub const HANDSHAKE_FRAME_MAX: usize = 1024;
+/// Largest frame either side accepts after that.
+pub const FRAME_MAX: usize = 1 << 20;
 /// Raw bytes per output / stdin chunk.
 pub const CHUNK: usize = 32 * 1024;
-pub const PING_SECS: u64 = 20;
-pub const IDLE_SECS: u64 = 60;
+/// Both sides send a ping this often, independently of what they receive...
+pub const PING: Duration = Duration::from_secs(20);
+/// ...and give up on a peer that has been silent for this long.
+const IDLE: Duration = Duration::from_secs(60);
 
 // ------------------------------------------------------------------ helpers
 
@@ -59,91 +68,111 @@ pub fn clean(s: &str, max: usize) -> String {
     out
 }
 
-/// Host names: 1-64 characters of `[A-Za-z0-9._-]`.
-pub fn check_name(name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !ok {
-        bail!("host name must be 1-64 characters of A-Z a-z 0-9 . _ - (got '{}')", clean(name, 70));
+/// `HOST`, `HOST:PORT`, `IPv6` or `[IPv6]:PORT` -> an address to dial (default port 8443).
+pub fn dial_addr(addr: &str) -> Result<String> {
+    let addr = addr.trim();
+    if let Ok(ip) = addr.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, PORT).to_string());
     }
-    Ok(())
+    if addr.parse::<SocketAddr>().is_ok() {
+        return Ok(addr.into());
+    }
+    if let Some(Ok(ip)) = addr.strip_prefix('[').and_then(|a| a.strip_suffix(']')).map(str::parse::<IpAddr>) {
+        return Ok(SocketAddr::new(ip, PORT).to_string());
+    }
+    let (host, port) = match addr.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()),
+        None => (addr, Some(PORT)),
+    };
+    match port {
+        Some(port) if !host.is_empty() && !host.contains([':', '[', ']', '/']) => Ok(format!("{host}:{port}")),
+        _ => bail!("address must be HOST or HOST:PORT, got '{}'", clean(addr, 100)),
+    }
 }
 
-// ------------------------------------------------------------------ join code
+// ------------------------------------------------------------------ access code
 
-const JOIN_PREFIX: &str = "mj2_";
+const CODE_PREFIX: &str = "mc3_";
 
-/// What `minion join NAME` prints for one agent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JoinCode {
-    /// host:port the agent dials
-    pub addr: String,
-    /// master public key
-    pub key: String,
-    pub name: String,
-    /// pre-shared key for this agent
-    pub psk: String,
+/// What an agent prints at start and `minion exec` needs.
+#[derive(Clone)]
+pub struct AccessCode {
+    /// agent public key
+    key: [u8; 32],
+    /// pre-shared key
+    psk: [u8; 32],
 }
 
-impl JoinCode {
+impl AccessCode {
     pub fn encode(&self) -> String {
-        let json = serde_json::to_vec(self).expect("serializable");
-        format!("{JOIN_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+        let raw = [self.key, self.psk].concat();
+        format!("{CODE_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
     }
 
     pub fn decode(s: &str) -> Result<Self> {
         let body = s
             .trim()
-            .strip_prefix(JOIN_PREFIX)
-            .ok_or_else(|| anyhow!("not a join code (should start with {JOIN_PREFIX})"))?;
-        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(body)
-            .context("damaged join code (copied incompletely?)")?;
-        let j: Self = serde_json::from_slice(&json).context("damaged join code")?;
-        check_name(&j.name)?;
-        key32(&j.key).context("join code: master key")?;
-        key32(&j.psk).context("join code: psk")?;
-        Ok(j)
+            .strip_prefix(CODE_PREFIX)
+            .ok_or_else(|| anyhow!("not an access code (should start with {CODE_PREFIX})"))?;
+        let damaged = "damaged access code (copied incompletely?)";
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).context(damaged)?;
+        if raw.len() != 64 {
+            bail!("{damaged}");
+        }
+        Ok(Self { key: raw[..32].try_into()?, psk: raw[32..].try_into()? })
     }
-}
-
-pub fn key32(s: &str) -> Result<[u8; 32]> {
-    unb64(s)?.try_into().map_err(|_| anyhow!("expected 32 bytes"))
 }
 
 // ------------------------------------------------------------------ keys
 
-pub struct Keypair {
-    pub private: Vec<u8>,
-    pub public: Vec<u8>,
+/// The agent's side of its access code, held in memory only.
+pub struct AgentKeys {
+    private: Vec<u8>,
+    code: AccessCode,
 }
 
-/// A fresh master key, held in memory only.
-pub fn generate_keypair() -> Result<Keypair> {
-    let kp = snow::Builder::new(PARAMS.parse()?).generate_keypair()?;
-    Ok(Keypair { private: kp.private.to_vec(), public: kp.public.to_vec() })
+impl AgentKeys {
+    pub fn generate() -> Result<Self> {
+        let kp = snow::Builder::new(PARAMS.parse()?).generate_keypair()?;
+        let key = kp.public[..].try_into()?;
+        Ok(Self { private: kp.private.to_vec(), code: AccessCode { key, psk: random32() } })
+    }
+
+    pub fn code(&self) -> &AccessCode {
+        &self.code
+    }
 }
 
 // ------------------------------------------------------------------ framing
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, body: &[u8]) -> Result<()> {
+    if body.len() > FRAME_MAX {
+        bail!("message too large ({} bytes)", body.len());
+    }
     w.write_all(&(body.len() as u32).to_be_bytes()).await?;
     w.write_all(body).await?;
     w.flush().await?;
     Ok(())
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
+/// Not cancellation safe: dropping it midway loses the part already read.
+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > FRAME_MAX {
+    if len > max {
         bail!("frame too large ({len} bytes)");
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
     Ok(body)
+}
+
+/// `read_frame` that fails when the peer has gone silent.
+pub async fn read_frame_or_idle<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
+    tokio::time::timeout(IDLE, read_frame(r, FRAME_MAX))
+        .await
+        .map_err(|_| anyhow!("no data for {}s", IDLE.as_secs()))?
 }
 
 // ------------------------------------------------------------------ session
@@ -207,95 +236,43 @@ fn split(st: StatelessTransportState) -> (Tx, Rx) {
     )
 }
 
-/// Why an agent's handshake failed; decides whether reconnecting can help.
-#[derive(Debug)]
-pub enum HandshakeError {
-    /// The master is not the one in the join code, or no longer knows this code
-    /// (e.g. it was restarted). Retrying won't help.
-    Rejected(String),
-    /// Network trouble; worth retrying.
-    Io(anyhow::Error),
-}
-
-/// Agent side: prove we hold the join code and check we reached the right master.
-pub async fn agent_handshake<S: AsyncRead + AsyncWrite + Unpin>(
-    s: &mut S,
-    code: &JoinCode,
-) -> Result<(Tx, Rx), HandshakeError> {
-    let io = |e: anyhow::Error| HandshakeError::Io(e);
-    let master = key32(&code.key).map_err(io)?;
-    let psk = key32(&code.psk).map_err(io)?;
-    let mut hs = snow::Builder::new(PARAMS.parse().map_err(|e| io(anyhow!("{e}")))?)
-        .prologue(PROLOGUE)
-        .and_then(|b| b.remote_public_key(&master))
-        .and_then(|b| b.psk(2, &psk))
-        .and_then(|b| b.build_initiator())
-        .map_err(|e| io(anyhow!("{e}")))?;
-    let mut buf = vec![0u8; NOISE_MAX];
-    // msg 1 carries our name, encrypted to the master's key.
-    let n = hs.write_message(code.name.as_bytes(), &mut buf).map_err(|e| io(anyhow!("{e}")))?;
-    write_frame(s, &buf[..n]).await.map_err(io)?;
-    let reply = match read_frame(s).await {
-        Ok(r) => r,
-        // The master hangs up after msg 1 when it doesn't know the name or code.
-        Err(_) => {
-            return Err(HandshakeError::Rejected(
-                "the master does not accept this join code (was it restarted? get a new code with `minion join`)".into(),
-            ));
-        }
-    };
-    hs.read_message(&reply, &mut buf).map_err(|_| {
-        HandshakeError::Rejected(
-            "handshake failed: this is not the master from the join code, or the code is outdated".into(),
-        )
-    })?;
-    Ok(split(hs.into_stateless_transport_mode().map_err(|e| io(anyhow!("{e}")))?))
-}
-
-/// Master side: read the agent's name, look up its PSK, answer. Returns the name and the
-/// session; the caller must still see one message decrypt before trusting the agent.
-pub async fn master_handshake<S: AsyncRead + AsyncWrite + Unpin>(
-    s: &mut S,
-    key: &Keypair,
-    psk_for: impl FnOnce(&str) -> Option<[u8; 32]>,
-) -> Result<(String, Tx, Rx)> {
+/// Client side: prove we hold the access code and check we reached its agent.
+pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, code: &AccessCode) -> Result<(Tx, Rx)> {
     let mut hs = snow::Builder::new(PARAMS.parse()?)
         .prologue(PROLOGUE)?
-        .local_private_key(&key.private)?
-        .build_responder()?;
+        .remote_public_key(&code.key)?
+        .psk(0, &code.psk)?
+        .build_initiator()?;
     let mut buf = vec![0u8; NOISE_MAX];
-    let first = read_frame(s).await?;
-    let n = hs.read_message(&first, &mut buf).map_err(|_| anyhow!("bad handshake (wrong master key?)"))?;
-    let name = String::from_utf8(buf[..n].to_vec()).map_err(|_| anyhow!("bad name"))?;
-    check_name(&name)?;
-    let psk = psk_for(&name).ok_or_else(|| anyhow!("no join code issued for '{name}'"))?;
-    hs.set_psk(2, &psk)?;
     let n = hs.write_message(&[], &mut buf)?;
     write_frame(s, &buf[..n]).await?;
-    let (tx, rx) = split(hs.into_stateless_transport_mode()?);
-    Ok((name, tx, rx))
+    // The agent hangs up without answering when the code is wrong.
+    let reply = read_frame(s, HANDSHAKE_FRAME_MAX)
+        .await
+        .context("no valid answer: wrong access code (the agent makes a new one each time it starts), or not a minion agent")?;
+    hs.read_message(&reply, &mut buf)
+        .map_err(|_| anyhow!("handshake failed: this is not the agent the access code belongs to"))?;
+    Ok(split(hs.into_stateless_transport_mode()?))
+}
+
+/// Agent side (listens): answers only a peer that holds the access code. The first
+/// message may be a replay, so the caller must still see one message decrypt before
+/// trusting the peer.
+pub async fn agent_handshake<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, keys: &AgentKeys) -> Result<(Tx, Rx)> {
+    let mut hs = snow::Builder::new(PARAMS.parse()?)
+        .prologue(PROLOGUE)?
+        .local_private_key(&keys.private)?
+        .psk(0, &keys.code.psk)?
+        .build_responder()?;
+    let mut buf = vec![0u8; NOISE_MAX];
+    let first = read_frame(s, HANDSHAKE_FRAME_MAX).await?;
+    hs.read_message(&first, &mut buf).map_err(|_| anyhow!("wrong access code"))?;
+    let n = hs.write_message(&[], &mut buf)?;
+    write_frame(s, &buf[..n]).await?;
+    Ok(split(hs.into_stateless_transport_mode()?))
 }
 
 // ------------------------------------------------------------------ messages
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HostInfo {
-    pub hostname: String,
-    pub os: String,
-    pub arch: String,
-    pub uid: u32,
-    pub version: String,
-}
-
-impl HostInfo {
-    pub fn cleaned(mut self) -> Self {
-        self.hostname = clean(&self.hostname, 64);
-        self.os = clean(&self.os, 64);
-        self.arch = clean(&self.arch, 16);
-        self.version = clean(&self.version, 16);
-        self
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -307,11 +284,11 @@ pub enum Stream {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ToAgent {
-    /// Run `cmd` with `/bin/sh -c`. With `stdin`, data follows as `Stdin` + `StdinEnd`.
-    Exec { id: u64, cmd: String, timeout_secs: Option<u64>, cwd: Option<String>, stdin: bool },
-    Stdin { id: u64, data: String },
-    StdinEnd { id: u64 },
-    Cancel { id: u64 },
+    /// First message: run `cmd` with `/bin/sh -c` (`timeout_secs` 0 = no limit). With
+    /// `stdin`, data follows as `Stdin` + `StdinEnd`.
+    Exec { cmd: String, timeout_secs: u64, cwd: Option<String>, stdin: bool },
+    Stdin { data: String },
+    StdinEnd,
     Ping,
 }
 
@@ -320,7 +297,6 @@ pub struct ExitStatus {
     pub code: Option<i32>,
     pub signal: Option<i32>,
     pub timed_out: bool,
-    pub duration_ms: u64,
 }
 
 impl ExitStatus {
@@ -339,13 +315,12 @@ impl ExitStatus {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
-pub enum ToMaster {
-    Hello { info: HostInfo },
-    Started { id: u64, pid: u32 },
-    Output { id: u64, stream: Stream, data: String },
-    Exit { id: u64, status: ExitStatus },
-    Error { id: u64, message: String },
-    Pong,
+pub enum ToClient {
+    Output { stream: Stream, data: String },
+    /// Last message: how the command ended, or why it could not run.
+    Exit { status: ExitStatus },
+    Error { message: String },
+    Ping,
 }
 
 #[cfg(test)]
@@ -354,20 +329,15 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_and_tamper() {
-        let key = generate_keypair().unwrap();
-        let psk = random32();
-        let code = JoinCode { addr: "x:1".into(), key: b64(&key.public), name: "web1".into(), psk: b64(&psk) };
-        let code = JoinCode::decode(&code.encode()).unwrap();
+        let keys = AgentKeys::generate().unwrap();
+        let code = AccessCode::decode(&keys.code().encode()).unwrap();
 
         // good handshake
         let (mut a, mut m) = tokio::io::duplex(1 << 16);
-        let c2 = code.clone();
-        let agent = tokio::spawn(async move { agent_handshake(&mut a, &c2).await.map(|s| (s, a)) });
-        let (name, mut mtx, mut mrx) = master_handshake(&mut m, &key, |n| (n == "web1").then_some(psk)).await.unwrap();
-        assert_eq!(name, "web1");
-        let ((mut atx, mut arx), _a) = agent.await.unwrap().unwrap();
-        let f = atx.seal(&ToMaster::Pong);
-        assert!(matches!(mrx.open::<ToMaster>(&f).unwrap(), ToMaster::Pong));
+        let (ra, rm) = tokio::join!(agent_handshake(&mut a, &keys), client_handshake(&mut m, &code));
+        let ((mut atx, mut arx), (mut mtx, mut mrx)) = (ra.unwrap(), rm.unwrap());
+        let f = atx.seal(&ToClient::Ping);
+        assert!(matches!(mrx.open::<ToClient>(&f).unwrap(), ToClient::Ping));
         let f = mtx.seal(&ToAgent::Ping);
         assert!(matches!(arx.open::<ToAgent>(&f).unwrap(), ToAgent::Ping));
         // replaying a frame fails
@@ -377,29 +347,84 @@ mod tests {
         let last = g.len() - 1;
         g[last] ^= 1;
         assert!(arx.open::<ToAgent>(&g).is_err());
+    }
 
-        // wrong PSK on the master side: the agent rejects the master
-        let (mut a, mut m) = tokio::io::duplex(1 << 16);
-        let c2 = code.clone();
-        let agent = tokio::spawn(async move { agent_handshake(&mut a, &c2).await.err() });
-        let _ = master_handshake(&mut m, &key, |_| Some([0u8; 32])).await;
-        assert!(matches!(agent.await.unwrap(), Some(HandshakeError::Rejected(_))));
+    #[tokio::test]
+    async fn wrong_code_gets_no_answer() {
+        let keys = AgentKeys::generate().unwrap();
+        let other = AgentKeys::generate().unwrap();
+        // right public key but wrong PSK, and right PSK but wrong public key
+        for bad in [
+            AccessCode { key: keys.code.key, psk: other.code.psk },
+            AccessCode { key: other.code.key, psk: keys.code.psk },
+        ] {
+            let (mut a, mut m) = tokio::io::duplex(1 << 16);
+            let agent = async {
+                let failed = agent_handshake(&mut a, &keys).await.is_err();
+                a.shutdown().await.unwrap();
+                failed
+            };
+            let (agent_failed, client) = tokio::join!(agent, client_handshake(&mut m, &bad));
+            assert!(agent_failed);
+            assert!(format!("{:#}", client.err().unwrap()).contains("no valid answer"));
+        }
+    }
 
-        // an impostor master (different key) can't even read the name
-        let other = generate_keypair().unwrap();
+    #[tokio::test]
+    async fn replayed_first_message_gives_no_session() {
+        let keys = AgentKeys::generate().unwrap();
         let (mut a, mut m) = tokio::io::duplex(1 << 16);
-        let c2 = code.clone();
-        let agent = tokio::spawn(async move { agent_handshake(&mut a, &c2).await.err() });
-        assert!(master_handshake(&mut m, &other, |_| Some(psk)).await.is_err());
-        drop(m);
-        assert!(matches!(agent.await.unwrap(), Some(HandshakeError::Rejected(_))));
+        let code = keys.code().clone();
+        let client = tokio::spawn(async move { client_handshake(&mut m, &code).await.map(|_| ()) });
+        let first = read_frame(&mut a, HANDSHAKE_FRAME_MAX).await.unwrap();
+        client.abort();
+
+        // Two sessions from the same recorded message don't share keys, so data
+        // recorded from one can't be replayed into the other.
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let (mut a, mut m) = tokio::io::duplex(1 << 16);
+            write_frame(&mut m, &first).await.unwrap();
+            sessions.push(agent_handshake(&mut a, &keys).await.unwrap());
+        }
+        let f = sessions[0].0.seal(&ToClient::Ping);
+        let g = sessions[1].0.seal(&ToClient::Ping);
+        assert_ne!(f, g);
+        assert!(sessions[1].1.open::<ToAgent>(&f).is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_handshake_is_refused() {
+        let (mut a, mut m) = tokio::io::duplex(1 << 16);
+        m.write_all(&(FRAME_MAX as u32).to_be_bytes()).await.unwrap();
+        assert!(agent_handshake(&mut a, &AgentKeys::generate().unwrap()).await.is_err());
     }
 
     #[test]
-    fn clean_and_names() {
+    fn addresses_and_codes() {
+        for (given, want) in [
+            ("web1.example.com", "web1.example.com:8443"),
+            ("web1:9000", "web1:9000"),
+            ("10.0.0.5", "10.0.0.5:8443"),
+            ("10.0.0.5:22", "10.0.0.5:22"),
+            ("fd00::1", "[fd00::1]:8443"),
+            ("[fd00::1]", "[fd00::1]:8443"),
+            ("[fd00::1]:9000", "[fd00::1]:9000"),
+        ] {
+            assert_eq!(dial_addr(given).unwrap(), want);
+        }
+        for bad in ["", ":8443", "web1:", "web1:99999", "http://web1", "[web1", "a:b:1"] {
+            assert!(dial_addr(bad).is_err(), "{bad}");
+        }
+        let code = AgentKeys::generate().unwrap().code().encode();
+        assert!(AccessCode::decode(&format!("  {code}\n")).is_ok());
+        assert!(AccessCode::decode(&code[..code.len() - 4]).is_err());
+        assert!(AccessCode::decode("mj2_abc").is_err());
+    }
+
+    #[test]
+    fn cleaning() {
         assert_eq!(clean("ok\x1b[31m\n", 10), "ok[31m");
         assert_eq!(clean("abcdef", 3), "abc…");
-        assert!(check_name("web-1.prod").is_ok());
-        assert!(check_name("a b").is_err());
     }
 }

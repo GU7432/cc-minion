@@ -1,33 +1,23 @@
-//! minion: let Claude run commands (as root) on servers, over an encrypted link from each
-//! server's agent to a master on the machine where Claude runs. One binary:
+//! minion: let Claude run commands (as root) on a server, over one encrypted connection
+//! per command. One binary, nothing resident on Claude's machine, nothing saved:
 //!
-//!   minion master                      on Claude's machine; agents dial in
-//!   minion join web1                   prints the command for server web1
-//!   echo 'mj2_…' | sudo ./minion agent -   on the server
-//!   minion hosts | exec | mcp          use it (CLI, or MCP server for Claude Code)
-//!
-//! Nothing is written to disk: the master's key and the join codes live in its memory;
-//! the agent keeps only a private temp directory that it removes on exit.
+//!   sudo ./minion agent                                 on the server, while needed
+//!   MINION_CODE=mc3_… minion exec HOST -- COMMAND       on Claude's machine
 
 mod agent;
-mod local;
-mod master;
-mod mcp;
+mod client;
 mod wire;
 
 use std::net::SocketAddr;
-use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
 
 /// Exit status for failures of minion itself (not the remote command).
-const EXIT_MINION: u8 = 255;
+const EXIT_MINION: i32 = 255;
 
 #[derive(Parser)]
-#[command(version, about = "Run commands on servers from Claude through a master/agent link")]
+#[command(version, about = "Run commands on a server from Claude")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -35,37 +25,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the master (on the machine where Claude runs). Keep it running.
-    Master {
-        /// Address to listen on for agents.
-        #[arg(long, default_value = "0.0.0.0:8443")]
-        listen: SocketAddr,
-        /// HOST:PORT servers use to reach this machine (put into join codes).
-        #[arg(long)]
-        public_addr: Option<String>,
-    },
-    /// Print the command that connects server NAME to the running master.
-    Join {
-        name: String,
-        /// HOST:PORT the server should dial, if not the master's --public-addr.
-        #[arg(long)]
-        addr: Option<String>,
-    },
-    /// Run the agent on a server: `echo '<join code>' | sudo ./minion agent -`.
+    /// Run on the server: prints an access code and runs commands until stopped.
     Agent {
-        /// The join code, or `-` / nothing to read it from stdin (keeps it out of `ps`).
-        #[arg(default_value = "-")]
-        code: String,
-    },
-    /// List connected servers.
-    Hosts {
-        #[arg(long)]
-        json: bool,
+        /// Address to listen on.
+        #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], wire::PORT)))]
+        listen: SocketAddr,
     },
     /// Run a shell command on a server; exits with the remote command's status.
     ///
-    /// Example: minion exec web1 -- systemctl status nginx
+    /// The access code is read from the MINION_CODE environment variable. Stopping this
+    /// process (e.g. Ctrl+C) stops the remote command too.
+    ///
+    /// Example: MINION_CODE=mc3_… minion exec 203.0.113.5 -- systemctl status nginx
     Exec {
+        /// HOST or HOST:PORT of the agent (default port 8443).
         host: String,
         /// Kill the command after this many seconds (0 = no limit).
         #[arg(short, long, default_value_t = 600)]
@@ -80,110 +53,30 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// MCP server on stdio for Claude Code: `claude mcp add minion -- minion mcp`.
-    Mcp,
 }
 
 #[tokio::main]
-async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            eprintln!("minion: {e:#}");
-            ExitCode::from(EXIT_MINION)
-        }
+async fn main() {
+    let status = run(Cli::parse().cmd).await.unwrap_or_else(|e| {
+        eprintln!("minion: {e:#}");
+        EXIT_MINION
+    });
+    if status != 0 {
+        std::process::exit(status);
     }
 }
 
-async fn run(cli: Cli) -> Result<u8> {
-    match cli.cmd {
-        Cmd::Master { listen, public_addr } => master::run(listen, public_addr).await.map(|_| 0),
-        Cmd::Agent { code } => agent::run(code).await.map(|_| 0),
-        Cmd::Mcp => mcp::serve().await.map(|_| 0),
-        Cmd::Join { name, addr } => {
-            let code = local::join(&name, addr).await?;
-            println!(
-                "On '{name}', copy this binary over and run:\n\n    echo '{code}' | sudo ./minion agent -\n\n\
-                 Keep this line private: it lets a machine connect as '{name}'. It stops working \
-                 when the master restarts."
-            );
-            Ok(0)
-        }
-        Cmd::Hosts { json } => {
-            let hosts = local::hosts().await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&hosts)?);
-            } else if hosts.is_empty() {
-                println!("(no agents connected)");
-            } else {
-                println!("{:<16} {:<22} {:<8} {:<5} {:<8} OS", "NAME", "FROM", "ARCH", "UID", "UPTIME");
-                for h in hosts {
-                    println!(
-                        "{:<16} {:<22} {:<8} {:<5} {:<8} {}",
-                        h.name, h.addr, h.info.arch, h.info.uid, fmt_secs(h.connected_secs), h.info.os
-                    );
-                }
-            }
-            Ok(0)
-        }
+async fn run(cmd: Cmd) -> Result<i32> {
+    match cmd {
+        // Returning normally drops the agent's tasks, which stops running commands.
+        Cmd::Agent { listen } => agent::run(listen).await.map(|_| 0),
         Cmd::Exec { host, timeout, cwd, stdin, command } => {
-            let stdin_rx = stdin.then(spawn_stdin_reader);
-            let (cancel_tx, cancel_rx) = mpsc::channel(4);
-            tokio::spawn(async move {
-                // First Ctrl+C cancels the remote command, the second gives up.
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    eprintln!("minion: cancelling remote command (Ctrl+C again to quit)");
-                    let _ = cancel_tx.send(()).await;
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        std::process::exit(EXIT_MINION.into());
-                    }
-                }
-            });
-            let opts = local::ExecOpts { host, cmd: command.join(" "), timeout_secs: timeout, cwd };
-            let status = local::exec(opts, stdin_rx, cancel_rx, |stream, data| {
-                use std::io::Write;
-                match stream {
-                    wire::Stream::Stdout => {
-                        let mut o = std::io::stdout().lock();
-                        o.write_all(&data)?;
-                        o.flush()?;
-                    }
-                    wire::Stream::Stderr => {
-                        let mut e = std::io::stderr().lock();
-                        e.write_all(&data)?;
-                        e.flush()?;
-                    }
-                }
-                Ok(())
-            })
-            .await?;
+            let status = client::exec(&host, command.join(" "), timeout, cwd, stdin).await?;
             if status.timed_out {
                 eprintln!("minion: remote command timed out and was killed");
             }
-            Ok(status.status())
+            // Exit right here: a blocked read of our stdin would hold up a normal return.
+            std::process::exit(status.status().into())
         }
-    }
-}
-
-fn spawn_stdin_reader() -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel(4);
-    tokio::spawn(async move {
-        let mut si = tokio::io::stdin();
-        let mut buf = vec![0u8; wire::CHUNK];
-        while let Ok(n @ 1..) = si.read(&mut buf).await {
-            if tx.send(buf[..n].to_vec()).await.is_err() {
-                return;
-            }
-        }
-    });
-    rx
-}
-
-fn fmt_secs(s: u64) -> String {
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m", s / 60),
-        3600..86400 => format!("{}h{}m", s / 3600, s % 3600 / 60),
-        _ => format!("{}d{}h", s / 86400, s % 86400 / 3600),
     }
 }

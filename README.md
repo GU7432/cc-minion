@@ -2,93 +2,81 @@
 
 English | [繁體中文](README_zh.md)
 
-Let Claude run commands (including as root) on servers you set up on the fly: one small
-static binary, no install, nothing saved, encrypted.
+Let Claude run commands (including as root) on a server for a while: one small static
+binary, no install, no daemon, nothing saved, encrypted.
 
 ```
- machine where Claude runs                         server (temporary)
-┌───────────────────────────┐                     ┌────────────────────────┐
-│ minion master  (daemon)   │◄─── encrypted TCP ──│ minion agent (as root) │
-│   ▲ private unix socket   │   the agent dials   └────────────────────────┘
-│ minion CLI / minion mcp   │
-└───────────────────────────┘
+ machine where Claude runs                 server (temporary)
+┌─────────────────────────┐               ┌────────────────────────┐
+│ minion exec HOST -- cmd │─encrypted TCP►│ minion agent (as root) │
+└─────────────────────────┘               └────────────────────────┘
 ```
 
-The server only makes an outbound connection, so it needs no open port and no SSH setup.
-The master must be reachable from the server (public IP or same network) on one TCP port.
+It works while `minion agent` is open on the server; stop it and it's over. The server
+must be reachable from Claude's machine on one TCP port (8443 by default; open it in the
+server's firewall, ideally only for your address). Claude's machine needs no open port.
 
 ## Use
 
 ```sh
-# On the machine where Claude runs (keep it running, e.g. in tmux)
-minion master --public-addr 203.0.113.5:8443
+# On the server (copy the binary over first): prints an access code
+sudo ./minion agent
 
-# For each server: prints the line to run there
-minion join web1
-
-# On the server (copy the binary over first)
-echo 'mj2_…' | sudo ./minion agent -
-
-# Then
-minion hosts
-minion exec web1 -- systemctl status nginx
-cat app.conf | minion exec web1 --stdin -- 'cat > /etc/app.conf'
-claude mcp add -s user minion -- /path/to/minion mcp      # for Claude Code
+# On the machine where Claude runs, or paste this line to Claude
+MINION_CODE=mc3_… minion exec 203.0.113.5 -- systemctl status nginx
 ```
 
-- `master --listen` defaults to `0.0.0.0:8443`. `--public-addr` is the address servers dial;
-  it can also be given per server with `minion join web1 --addr HOST:PORT`.
-- Piping the join code into the agent keeps it out of `ps` on the server
-  (`sudo ./minion agent` alone asks for it).
+To keep the code out of Claude's conversation, set it before starting Claude:
+
+```sh
+read -rs MINION_CODE && export MINION_CODE     # paste the code, press Enter
+claude                                         # then: "use `minion exec 203.0.113.5 -- …`"
+```
+
+More examples (with `MINION_CODE` set):
+
+```sh
+cat app.conf | minion exec 203.0.113.5 --stdin -- 'cat > /etc/app.conf'
+minion exec -t 0 203.0.113.5 -- apt-get -y upgrade     # no time limit; Claude can run
+                                                       # this in a background shell
+```
+
+- Each agent has its own code; with several servers, set `MINION_CODE` per command.
+- For another port: `agent --listen 0.0.0.0:9000`, then `minion exec HOST:9000 -- …`.
 - `exec` streams output and exits with the remote status (124 timeout, 128+N killed by
-  signal N, 255 minion error). Default timeout 600 s (`-t 0` = none). Ctrl+C stops the
-  remote command's whole process group.
+  signal N, 255 minion error). Default timeout 600 s (`-t 0` = none).
 
-## Nothing is saved
+## When something stops
 
-- The master generates its key at start and keeps it, and every join code it issued, in
-  memory. **Restarting the master invalidates all join codes**; agents using an old one
-  exit with a clear message.
-- The agent writes no files. It creates a private (0700) temp directory for background
-  jobs (`$MINION_TMP`) and deletes it when stopped (Ctrl+C or SIGTERM).
-- If the connection drops, the agent reconnects by itself while the master is up.
+- **Each command has its own connection.** If `minion exec` stops (Ctrl+C, killed, network
+  lost), the agent stops that command's process group. A silently dead network is
+  noticed after about 60 s.
+- **When the agent stops** (Ctrl+C, SIGTERM, terminal closed), so do the commands it is
+  running. (`kill -9` on the agent gives it no chance to stop them.)
+- What a finished command left in the background (`foo &`) keeps running, as do processes
+  that moved to their own session (`setsid`, services).
+- Nothing is saved: keys live in the agent's memory, each start makes a new code, and
+  neither side writes files. The agent prints the code to stderr; if you redirect that to
+  a file, the file holds it.
 
-## Encryption
+## Security
 
-Noise `NKpsk2_25519_ChaChaPoly_BLAKE2s` (X25519, ChaCha20-Poly1305, BLAKE2s, the
-building blocks of WireGuard) between agent and master:
+Noise `NKpsk0_25519_ChaChaPoly_BLAKE2s` (X25519, ChaCha20-Poly1305, BLAKE2s, the building
+blocks of WireGuard):
 
-- The join code carries the master's public key: the agent only talks to that master.
-- The join code also carries a random 256-bit key for that one server (PSK); completing
-  the handshake proves the agent holds that code. Codes are per server name.
-- Fresh ephemeral keys per connection (forward secrecy); the PSK keeps recorded traffic
-  safe even if X25519 is broken one day.
+- The access code carries the agent's public key, so `exec` only talks to that agent, and
+  a random 256-bit key (PSK): the agent hangs up, without answering, on anyone who lacks it.
+- Replaying a recorded handshake doesn't help: the command itself must be encrypted with
+  that connection's fresh keys, which also give forward secrecy.
 - Every message is authenticated and numbered: tampered, replayed, reordered or dropped
   data ends the connection. A command's stdin only reaches EOF through an authenticated
   end marker; if the link is cut first, the command is stopped instead.
-- On the master's machine, the CLI and MCP reach the daemon through a unix socket in a
-  0700 directory (`$XDG_RUNTIME_DIR/minion/` or `/tmp/minion-<uid>/`; `MINION_SOCKET`
-  overrides; the path must stay under 108 characters).
+- Before authentication: at most 64 connections, 10 s each. Handshake messages are limited
+  to 1 KiB, all others to 1 MiB. Flooding the port can keep you from connecting, but not
+  run anything; restrict the port to your address if that matters.
 
-Limits that bound misuse: 8 unauthenticated connections per source address (256 total),
-10 s to finish the handshake, 4 MiB per frame, 256 concurrent commands per agent. Text
-reported by agents is stripped of control characters before it is printed or shown to
-Claude.
-
-Whoever can use the master (your user account on that machine) can run root commands on
-every connected server. A join code is as sensitive as a password until the master
-restarts.
-
-## Claude Code tools (`minion mcp`)
-
-| Tool | What it does |
-|------|--------------|
-| `list_hosts` | connected servers: OS, arch, uid |
-| `exec` | shell command; exit code + stdout/stderr (long output keeps first 8 KB / last 24 KB) |
-| `read_file` | text file with line numbers, `offset` / `limit` |
-| `write_file` | create/overwrite via a temp file; existing owner and mode kept; `mode`, `make_dirs` |
-| `edit_file` | exact string replacement (unique unless `replace_all`) |
-| `job_start` / `job_status` / `job_list` / `job_kill` | background commands that outlive the call |
+Whoever has the code and can reach the port can run commands as the agent's user, usually
+root: treat it like a password until the agent stops.
 
 ## Build
 

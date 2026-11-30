@@ -1,340 +1,334 @@
-//! `minion agent`: runs on a server, dials the master and executes its commands.
-//! Writes nothing to disk except a private temp directory (for background jobs) that is
-//! removed on exit.
+//! `minion agent`: runs on a server and executes commands until it is stopped. Each
+//! connection runs one command; when the connection or the agent goes away, so does the
+//! command. Keys live in memory only (each start makes a new access code) and nothing is
+//! written to disk.
 
-use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::process::Command;
-use tokio::sync::{Notify, mpsc};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Semaphore, mpsc, watch};
 
-use crate::wire::{self, ExitStatus, HandshakeError, HostInfo, JoinCode, Stream, ToAgent, ToMaster};
+use crate::wire::{self, AgentKeys, ExitStatus, Rx, Stream, ToAgent, ToClient, Tx};
 
 macro_rules! log {
     ($($t:tt)*) => { eprintln!("[minion agent] {}", format!($($t)*)) };
 }
 
-enum StdinMsg {
-    Data(Vec<u8>),
-    End,
-}
+/// Unauthenticated connections allowed at once.
+const UNAUTHED_MAX: usize = 64;
+const AUTH_DEADLINE: Duration = Duration::from_secs(10);
 
-struct Running {
-    cancel: Arc<Notify>,
-    stdin: Option<mpsc::Sender<StdinMsg>>,
-}
-
-type RunningMap = Arc<Mutex<HashMap<u64, Running>>>;
-
-pub async fn run(code: String) -> Result<()> {
-    let code = read_code(code)?;
-    let tmp = make_private_tmp()?;
-    let result = tokio::select! {
-        r = serve(&code, &tmp) => r,
-        _ = shutdown_signal() => { log!("stopping"); Ok(()) }
-    };
-    let _ = std::fs::remove_dir_all(&tmp);
-    result
-}
-
-fn read_code(arg: String) -> Result<JoinCode> {
-    let text = if arg.is_empty() || arg == "-" {
-        use std::io::{BufRead, IsTerminal};
-        if std::io::stdin().is_terminal() {
-            eprintln!("Paste the join code (mj2_...), then press Enter:");
-        }
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        line
-    } else {
-        log!("note: a join code on the command line is visible to other users via `ps`; prefer: echo '<code>' | sudo ./minion agent -");
-        arg
-    };
-    JoinCode::decode(&text)
-}
-
-/// A fresh 0700 directory; `create_dir` fails if the path exists, so nobody can plant it.
-fn make_private_tmp() -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = std::env::temp_dir().join(format!("minion-{}", wire::b64(&wire::random32())[..12].replace(['/', '+'], "x")));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok(dir)
-}
-
-async fn shutdown_signal() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+pub async fn run(listen: SocketAddr) -> Result<()> {
+    let tcp = TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
+    let keys = Arc::new(AgentKeys::generate()?);
+    print_instructions(&keys, tcp.local_addr()?);
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
+        _ = accept(tcp, keys) => {}
+        r = shutdown_signal() => r?,
+    }
+    log!("stopping");
+    Ok(())
+}
+
+fn print_instructions(keys: &AgentKeys, listen: SocketAddr) {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if uid != 0 {
+        log!("not running as root (uid {uid}): commands run without root privileges");
+    }
+    log!("listening on {listen}; Ctrl+C to stop");
+    let addr = match (listen.ip().is_unspecified(), listen.port()) {
+        (true, wire::PORT) => "SERVER_ADDRESS".to_string(),
+        (true, port) => format!("SERVER_ADDRESS:{port}"),
+        (false, _) => listen.to_string(),
+    };
+    eprintln!(
+        "\nOn the machine where Claude runs:\n\n    \
+         MINION_CODE={} minion exec {addr} -- uname -a\n\n\
+         Keep the code private: it lets its holder run commands here as uid {uid} until \
+         this agent stops.\n",
+        keys.code().encode(),
+    );
+}
+
+async fn shutdown_signal() -> Result<()> {
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    // Closing the terminal stops the agent, unless it was started with nohup.
+    let mut hup = if hangup_ignored() { None } else { Some(signal(SignalKind::hangup())?) };
+    tokio::select! {
+        _ = int.recv() => {}
         _ = term.recv() => {}
+        _ = async { hup.as_mut().unwrap().recv().await }, if hup.is_some() => {}
+    }
+    Ok(())
+}
+
+fn hangup_ignored() -> bool {
+    // SAFETY: only reads the current SIGHUP action into a valid struct.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
     }
 }
 
-async fn serve(code: &JoinCode, tmp: &Path) -> Result<()> {
-    let info = host_info();
-    if info.uid != 0 {
-        log!("not running as root (uid {}): commands run without root privileges", info.uid);
-    }
-    log!("'{}' connecting to {}", code.name, code.addr);
-    let mut backoff = Duration::from_secs(1);
+// ------------------------------------------------------------------ connections
+
+async fn accept(tcp: TcpListener, keys: Arc<AgentKeys>) {
+    let unauthed = Arc::new(Semaphore::new(UNAUTHED_MAX));
     loop {
-        match session(code, &info, tmp).await {
-            Ok(()) => log!("disconnected from master"),
-            Err(HandshakeError::Rejected(why)) => bail!("{why}"),
-            Err(HandshakeError::Io(e)) => log!("connection error: {e:#}"),
-        }
-        if SESSION_OK.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            backoff = Duration::from_secs(1);
-        }
-        log!("reconnecting in {}s", backoff.as_secs());
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        let (s, addr) = match tcp.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                // e.g. out of file descriptors; must not take the agent down
+                log!("accept: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = unauthed.clone().try_acquire_owned() else { continue }; // drops the socket
+        let keys = keys.clone();
+        tokio::spawn(async move {
+            let authed = tokio::time::timeout(AUTH_DEADLINE, authenticate(s, &keys)).await;
+            drop(permit);
+            match authed {
+                Ok(Ok((s, tx, rx, first))) => {
+                    if let Err(e) = serve(s, tx, rx, first, addr).await {
+                        log!("{addr}: {e:#}");
+                    }
+                }
+                Ok(Err(e)) => log!("rejected {addr}: {e:#}"),
+                Err(_) => log!("rejected {addr}: handshake timed out"),
+            }
+        });
     }
 }
 
-static SESSION_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+async fn authenticate(mut s: TcpStream, keys: &AgentKeys) -> Result<(TcpStream, Tx, Rx, ToAgent)> {
+    s.set_nodelay(true).ok();
+    let (tx, mut rx) = wire::agent_handshake(&mut s, keys).await?;
+    // This message decrypting proves a live client, not a replayed handshake.
+    let body = wire::read_frame(&mut s, wire::FRAME_MAX).await?;
+    let first = rx.open(&body)?;
+    Ok((s, tx, rx, first))
+}
 
-async fn session(code: &JoinCode, info: &HostInfo, tmp: &Path) -> Result<(), HandshakeError> {
-    let io = HandshakeError::Io;
-    let mut tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&code.addr))
-        .await
-        .map_err(|_| io(anyhow!("timed out connecting to {}", code.addr)))?
-        .map_err(|e| io(anyhow!("connecting to {}: {e}", code.addr)))?;
-    tcp.set_nodelay(true).ok();
-    let (mut tx, mut rx) = tokio::time::timeout(Duration::from_secs(10), wire::agent_handshake(&mut tcp, code))
-        .await
-        .map_err(|_| io(anyhow!("handshake timed out")))??;
-    SESSION_OK.store(true, std::sync::atomic::Ordering::Relaxed);
-    log!("connected to master as '{}'", code.name);
-
-    let (mut r, mut w) = tcp.into_split();
+/// Run the one command of an authenticated connection.
+async fn serve(s: TcpStream, tx: Tx, mut rx: Rx, first: ToAgent, addr: SocketAddr) -> Result<()> {
+    let ToAgent::Exec { cmd, timeout_secs, cwd, stdin } = first else { bail!("expected a command") };
+    log!("{addr} runs: {cmd}");
+    let (mut r, w) = s.into_split();
     // Bounded: output faster than the link is slowed through the command's pipe.
-    let (out_tx, mut out_rx) = mpsc::channel::<ToMaster>(256);
-    out_tx.send(ToMaster::Hello { info: info.clone() }).await.ok();
-    let running: RunningMap = Arc::default();
-    let idle = Duration::from_secs(wire::IDLE_SECS);
+    let (out, out_rx) = mpsc::channel(64);
+    let writer = tokio::spawn(send_all(w, tx, out_rx));
 
-    let result: Result<()> = async {
-        loop {
-            tokio::select! {
-                Some(m) = out_rx.recv() => wire::write_frame(&mut w, &tx.seal(&m)).await?,
-                f = tokio::time::timeout(idle, wire::read_frame(&mut r)) => {
-                    let body = f.map_err(|_| anyhow!("master silent for {}s", wire::IDLE_SECS))??;
-                    let msg: ToAgent = rx.open(&body)?;
-                    handle(msg, &out_tx, &running, tmp).await;
-                }
-            }
-        }
+    let last = exec(&cmd, timeout_secs, cwd, stdin, &out, &mut r, &mut rx).await;
+    match &last {
+        ToClient::Exit { status } => log!("{addr} done: status {}", status.status()),
+        ToClient::Error { message } => log!("{addr} failed: {message}"),
+        _ => {}
     }
-    .await;
+    let _ = out.send(last).await;
+    drop(out); // the writer finishes once everything is sent
+    let _ = writer.await;
 
-    // Link gone: commands still waiting for stdin can't get the rest of it, so stop them
-    // rather than let them see a truncated input; others run to completion.
-    for r in running.lock().unwrap().values() {
-        if r.stdin.is_some() {
-            r.cancel.notify_one();
-        }
-    }
-    result.map_err(io)
+    // Closing with unread input would reset the connection and could destroy the result
+    // before the client has read it, so wait for the client to close first.
+    let mut buf = vec![0u8; wire::CHUNK];
+    let drain = async { while let Ok(1..) = r.read(&mut buf).await {} };
+    let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
+    Ok(())
 }
 
-async fn handle(msg: ToAgent, out: &mpsc::Sender<ToMaster>, running: &RunningMap, tmp: &Path) {
-    match msg {
-        ToAgent::Ping => {
-            let _ = out.send(ToMaster::Pong).await;
-        }
-        ToAgent::Exec { id, cmd, timeout_secs, cwd, stdin } => {
-            let cancel = Arc::new(Notify::new());
-            let (stdin_tx, stdin_rx) = if stdin {
-                let (t, r) = mpsc::channel(16);
-                (Some(t), Some(r))
-            } else {
-                (None, None)
-            };
-            let accepted = {
-                let mut map = running.lock().unwrap();
-                let ok = !map.contains_key(&id) && map.len() < 256;
-                if ok {
-                    map.insert(id, Running { cancel: cancel.clone(), stdin: stdin_tx });
-                }
-                ok
-            };
-            if !accepted {
-                let _ = out.send(ToMaster::Error { id, message: "busy or duplicate id".into() }).await;
-                return;
-            }
-            log!("exec #{id}: {cmd}");
-            let (out, running, tmp) = (out.clone(), running.clone(), tmp.to_path_buf());
-            tokio::spawn(async move {
-                let msg = exec(id, &cmd, timeout_secs, cwd, stdin_rx, &out, cancel, &tmp).await;
-                log!("done #{id}: {}", match &msg {
-                    ToMaster::Exit { status, .. } => format!("status {}", status.status()),
-                    ToMaster::Error { message, .. } => message.clone(),
-                    _ => String::new(),
-                });
-                running.lock().unwrap().remove(&id);
-                let _ = out.send(msg).await;
-            });
-        }
-        ToAgent::Stdin { id, data } => {
-            let tx = running.lock().unwrap().get(&id).and_then(|r| r.stdin.clone());
-            if let (Some(tx), Ok(d)) = (tx, wire::unb64(&data)) {
-                let _ = tx.send(StdinMsg::Data(d)).await;
-            }
-        }
-        ToAgent::StdinEnd { id } => {
-            let tx = running.lock().unwrap().get_mut(&id).and_then(|r| r.stdin.take());
-            if let Some(tx) = tx {
-                let _ = tx.send(StdinMsg::End).await;
-            }
-        }
-        ToAgent::Cancel { id } => {
-            if let Some(r) = running.lock().unwrap().get(&id) {
-                r.cancel.notify_one();
-            }
+async fn send_all(mut w: OwnedWriteHalf, mut tx: Tx, mut out: mpsc::Receiver<ToClient>) {
+    let mut ping = tokio::time::interval(wire::PING);
+    loop {
+        let msg = tokio::select! {
+            m = out.recv() => match m {
+                Some(m) => m,
+                None => return,
+            },
+            _ = ping.tick() => ToClient::Ping,
+        };
+        if wire::write_frame(&mut w, &tx.seal(&msg)).await.is_err() {
+            return; // closes `out`, which `exec` notices
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// ------------------------------------------------------------------ commands
+
+/// Kills a command's process group when dropped (e.g. because the agent is stopping),
+/// unless the command ended by itself: then what it left in the background may live on.
+struct Group {
+    pgid: libc::pid_t,
+    armed: bool,
+}
+
+impl Group {
+    fn kill(&self, sig: i32) {
+        if self.pgid > 0 {
+            // SAFETY: kill(2) on the process group created with process_group(0).
+            unsafe { libc::kill(-self.pgid, sig) };
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if self.armed {
+            self.kill(libc::SIGKILL);
+        }
+    }
+}
+
 async fn exec(
-    id: u64,
     cmd: &str,
-    timeout_secs: Option<u64>,
+    timeout_secs: u64,
     cwd: Option<String>,
-    stdin: Option<mpsc::Receiver<StdinMsg>>,
-    out: &mpsc::Sender<ToMaster>,
-    cancel: Arc<Notify>,
-    tmp: &Path,
-) -> ToMaster {
+    stdin: bool,
+    out: &mpsc::Sender<ToClient>,
+    r: &mut OwnedReadHalf,
+    rx: &mut Rx,
+) -> ToClient {
     let mut c = Command::new("/bin/sh");
     c.arg("-c")
         .arg(cmd)
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("MINION_TMP", tmp)
-        // own process group, so timeout/cancel can stop everything it started
+        .env_remove("MINION_CODE")
+        // own process group, so everything it started can be stopped together
         .process_group(0)
         .kill_on_drop(true);
     if let Some(d) = &cwd {
         c.current_dir(d);
     }
-    let start = Instant::now();
     let mut child = match c.spawn() {
         Ok(ch) => ch,
-        Err(e) => return ToMaster::Error { id, message: format!("spawn failed: {e}") },
+        Err(e) => return ToClient::Error { message: format!("cannot start the command: {e}") },
     };
-    let pid = child.id().unwrap_or(0);
-    let _ = out.send(ToMaster::Started { id, pid }).await;
-
-    // stdin: EOF only after an explicit End (which arrived authenticated); if the sender
-    // goes away without it, keep the pipe open until the process is stopped.
-    let writer = match (stdin, child.stdin.take()) {
-        (Some(mut rx), Some(mut si)) => Some(tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Some(StdinMsg::Data(d)) => {
-                        if si.write_all(&d).await.is_err() {
-                            return;
-                        }
-                    }
-                    Some(StdinMsg::End) => return, // drops `si`: EOF
-                    None => std::future::pending::<()>().await,
-                }
-            }
-        })),
-        _ => None,
-    };
-    let r_out = tokio::spawn(pipe(child.stdout.take().unwrap(), Stream::Stdout, id, out.clone()));
-    let r_err = tokio::spawn(pipe(child.stderr.take().unwrap(), Stream::Stderr, id, out.clone()));
+    // Held until the command has ended: on a lost connection it must be stopped, not see
+    // EOF and act on truncated input.
+    let mut input = child.stdin.take();
+    let mut group = Group { pgid: child.id().unwrap_or(0) as libc::pid_t, armed: true };
+    let (exited_tx, exited) = watch::channel(false);
+    let r_out = tokio::spawn(pipe(child.stdout.take().unwrap(), Stream::Stdout, out.clone(), exited.clone()));
+    let r_err = tokio::spawn(pipe(child.stderr.take().unwrap(), Stream::Stderr, out.clone(), exited));
 
     let deadline = async {
-        match timeout_secs.filter(|t| *t > 0) {
-            Some(t) => tokio::time::sleep(Duration::from_secs(t)).await,
-            None => std::future::pending().await,
+        match timeout_secs {
+            0 => std::future::pending().await,
+            t => tokio::time::sleep(Duration::from_secs(t)).await,
         }
     };
     let mut timed_out = false;
-    let status = tokio::select! {
-        s = child.wait() => s,
-        _ = deadline => { timed_out = true; terminate(pid, &mut child).await }
-        _ = cancel.notified() => terminate(pid, &mut child).await,
+    let mut lost = None;
+    let mut status = tokio::select! {
+        s = child.wait() => Some(s),
+        _ = deadline => { timed_out = true; None }
+        e = receive(r, rx, &mut input) => { lost = Some(e); None }
+        _ = out.closed() => { lost = Some(anyhow!("cannot send")); None }
     };
-    if let Some(w) = writer {
-        w.abort();
+    if status.is_none() {
+        status = Some(terminate(&group, &mut child).await);
     }
-    // Background children (`foo &`) can keep the pipes open; don't wait on them forever.
-    for r in [r_out, r_err] {
-        let abort = r.abort_handle();
-        if tokio::time::timeout(Duration::from_secs(2), r).await.is_err() {
-            abort.abort();
+    group.armed = false;
+    let _ = exited_tx.send(true);
+    if let Some(e) = lost {
+        // Nobody is left to read the output.
+        r_out.abort();
+        r_err.abort();
+        return ToClient::Error { message: format!("client gone, command stopped: {e:#}") };
+    }
+    let _ = tokio::join!(r_out, r_err);
+    match status.unwrap() {
+        Ok(s) => ToClient::Exit {
+            status: ExitStatus { code: s.code(), signal: s.signal(), timed_out },
+        },
+        Err(e) => ToClient::Error { message: format!("wait failed: {e}") },
+    }
+}
+
+/// Feed incoming stdin to the command; returns only when the connection fails. EOF is
+/// passed on only for an explicit `StdinEnd` (which arrived authenticated).
+async fn receive(r: &mut OwnedReadHalf, rx: &mut Rx, input: &mut Option<ChildStdin>) -> anyhow::Error {
+    let result: Result<std::convert::Infallible> = async {
+        loop {
+            let body = wire::read_frame_or_idle(r).await?;
+            match rx.open(&body)? {
+                ToAgent::Stdin { data } => {
+                    let data = wire::unb64(&data)?;
+                    if let Some(si) = input
+                        && si.write_all(&data).await.is_err()
+                    {
+                        *input = None; // the command closed its stdin
+                    }
+                }
+                ToAgent::StdinEnd => *input = None,
+                ToAgent::Ping => {}
+                ToAgent::Exec { .. } => bail!("unexpected second command"),
+            }
         }
     }
-    match status {
-        Ok(s) => ToMaster::Exit {
-            id,
-            status: ExitStatus {
-                code: s.code(),
-                signal: s.signal(),
-                timed_out,
-                duration_ms: start.elapsed().as_millis() as u64,
-            },
-        },
-        Err(e) => ToMaster::Error { id, message: format!("wait failed: {e}") },
+    .await;
+    match result {
+        Err(e) => e,
+        Ok(never) => match never {},
     }
 }
 
 /// SIGTERM the process group, SIGKILL after 3 s.
-async fn terminate(pid: u32, child: &mut tokio::process::Child) -> std::io::Result<std::process::ExitStatus> {
-    let pg = -(pid as libc::pid_t);
-    // SAFETY: kill(2) on the process group created with process_group(0).
-    unsafe { libc::kill(pg, libc::SIGTERM) };
-    let res = match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+async fn terminate(group: &Group, child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    group.kill(libc::SIGTERM);
+    let ended = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    group.kill(libc::SIGKILL);
+    match ended {
         Ok(s) => s,
-        Err(_) => {
-            unsafe { libc::kill(pg, libc::SIGKILL) };
-            child.wait().await
-        }
-    };
-    unsafe { libc::kill(pg, libc::SIGKILL) };
-    res
-}
-
-async fn pipe(mut r: impl AsyncRead + Unpin, stream: Stream, id: u64, out: mpsc::Sender<ToMaster>) {
-    let mut buf = vec![0u8; wire::CHUNK];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
-                if out.send(ToMaster::Output { id, stream, data: wire::b64(&buf[..n]) }).await.is_err() {
-                    return;
-                }
-            }
-        }
+        Err(_) => child.wait().await,
     }
 }
 
-fn host_info() -> HostInfo {
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".into());
-    let os = std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string()))
-        .unwrap_or_else(|| std::env::consts::OS.into());
-    HostInfo {
-        hostname,
-        os,
-        arch: std::env::consts::ARCH.into(),
-        // SAFETY: geteuid has no preconditions.
-        uid: unsafe { libc::geteuid() },
-        version: wire::VERSION.into(),
+/// Forward output until EOF. Background children (`foo &`) can keep the pipe open after
+/// the command exits; from then on only forward what is already in the pipe. Waiting for
+/// a slow client doesn't count, so its output isn't cut short.
+async fn pipe(
+    mut r: impl AsyncRead + Unpin,
+    stream: Stream,
+    out: mpsc::Sender<ToClient>,
+    mut exited: watch::Receiver<bool>,
+) {
+    let mut buf = vec![0u8; wire::CHUNK];
+    let mut done = false;
+    let mut wait = Duration::from_millis(500);
+    let mut left = 1usize << 20; // the largest usual pipe size
+    while left > 0 {
+        let n = if done {
+            let t = Instant::now();
+            let Ok(n) = tokio::time::timeout(wait, r.read(&mut buf)).await else { return };
+            wait = wait.saturating_sub(t.elapsed());
+            n
+        } else {
+            tokio::select! {
+                n = r.read(&mut buf) => n,
+                _ = exited.changed() => { done = true; continue }
+            }
+        };
+        let Ok(n @ 1..) = n else { return };
+        if out.send(ToClient::Output { stream, data: wire::b64(&buf[..n]) }).await.is_err() {
+            return;
+        }
+        if done {
+            left = left.saturating_sub(n);
+        }
     }
 }

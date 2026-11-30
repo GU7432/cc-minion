@@ -2,88 +2,75 @@
 
 [English](README.md) | 繁體中文
 
-讓 Claude 在臨時設定的伺服器上執行指令（包括以 root 身分）：一個小型靜態執行檔、免安裝、
-不保存任何東西、全程加密。
+讓 Claude 臨時在伺服器上執行指令（包括以 root 身分）：一個小型靜態執行檔、免安裝、
+沒有常駐程式、不保存任何東西、全程加密。
 
 ```
- Claude 執行的機器                                  伺服器（臨時）
-┌───────────────────────────┐                     ┌────────────────────────┐
-│ minion master（常駐）      │◄──── 加密 TCP ──────│ minion agent（root）    │
-│   ▲ 私有 unix socket       │   由 agent 主動連入   └────────────────────────┘
-│ minion CLI / minion mcp   │
-└───────────────────────────┘
+ Claude 執行的機器                          伺服器（臨時）
+┌─────────────────────────┐               ┌────────────────────────┐
+│ minion exec HOST -- cmd │── 加密 TCP ──►│ minion agent（root）    │
+└─────────────────────────┘               └────────────────────────┘
 ```
 
-伺服器只需要主動向外連線，所以不必開放任何埠，也不必設定 SSH。
-master 必須讓伺服器連得到（公開 IP 或同一個內網），並開放一個 TCP 埠。
+伺服器上的 `minion agent` 開著才能用，關掉就結束。Claude 的機器必須能連到伺服器的一個
+TCP 埠（預設 8443；請在伺服器的防火牆開放，最好只允許你的位址）。Claude 的機器不必開放任何埠。
 
 ## 使用方式
 
 ```sh
-# 在 Claude 執行的機器上（保持執行，例如放在 tmux 裡）
-minion master --public-addr 203.0.113.5:8443
+# 在伺服器上（先把執行檔複製過去）：會印出 access code
+sudo ./minion agent
 
-# 每台伺服器各執行一次：印出要在那台伺服器上執行的指令
-minion join web1
-
-# 在伺服器上（先把執行檔複製過去）
-echo 'mj2_…' | sudo ./minion agent -
-
-# 接著
-minion hosts
-minion exec web1 -- systemctl status nginx
-cat app.conf | minion exec web1 --stdin -- 'cat > /etc/app.conf'
-claude mcp add -s user minion -- /path/to/minion mcp      # 給 Claude Code 使用
+# 在 Claude 執行的機器上執行，或直接把這一行貼給 Claude
+MINION_CODE=mc3_… minion exec 203.0.113.5 -- systemctl status nginx
 ```
 
-- `master --listen` 預設為 `0.0.0.0:8443`。`--public-addr` 是伺服器要連的位址；
-  也可以在個別伺服器上指定：`minion join web1 --addr HOST:PORT`。
-- 用管線把 join code 傳給 agent，它就不會出現在伺服器的 `ps` 中
-  （只執行 `sudo ./minion agent` 也會提示你貼上）。
+如果不想讓 code 出現在 Claude 的對話中，請在啟動 Claude 前先設定：
+
+```sh
+read -rs MINION_CODE && export MINION_CODE     # 貼上 code 後按 Enter
+claude                                         # 再告訴它：「用 `minion exec 203.0.113.5 -- …`」
+```
+
+其他範例（已設定 `MINION_CODE`）：
+
+```sh
+cat app.conf | minion exec 203.0.113.5 --stdin -- 'cat > /etc/app.conf'
+minion exec -t 0 203.0.113.5 -- apt-get -y upgrade     # 不限時間；Claude 可以放在
+                                                       # 背景 shell 執行
+```
+
+- 每個 agent 都有自己的 code；有多台伺服器時，請在每個指令前各自指定 `MINION_CODE`。
+- 使用其他埠：`agent --listen 0.0.0.0:9000`，再執行 `minion exec HOST:9000 -- …`。
 - `exec` 會串流輸出，並以遠端的結束碼結束（逾時為 124，被訊號 N 終止為 128+N，
-  minion 自身錯誤為 255）。預設逾時 600 秒（`-t 0` 表示不設限）。按 Ctrl+C 會終止遠端指令的
-  整個 process group。
+  minion 自身錯誤為 255）。預設逾時 600 秒（`-t 0` 表示不設限）。
 
-## 不保存任何東西
+## 停止時會發生什麼事
 
-- master 啟動時產生金鑰，連同它發出的所有 join code 只存在記憶體中。
-  **重啟 master 後，所有 join code 都會失效**；使用舊 join code 的 agent 會顯示清楚的訊息並結束。
-- agent 不寫入任何檔案。它會為背景工作建立一個私有（0700）暫存目錄（`$MINION_TMP`），
-  停止時（Ctrl+C 或 SIGTERM）一併刪除。
-- 連線中斷時，只要 master 還在執行，agent 會自動重新連線。
+- **每個指令使用獨立的連線。** `minion exec` 一停止（Ctrl+C、被終止或網路中斷），agent
+  就會終止該指令的整個 process group。若網路無聲無息地斷掉，大約 60 秒後會偵測到。
+- **agent 停止時**（Ctrl+C、SIGTERM 或關閉終端機），正在執行的指令也會一併停止。
+  （若對 agent 使用 `kill -9`，它就沒有機會終止這些指令。）
+- 指令正常結束後留在背景的程式（`foo &`）會繼續執行；自行建立 session 的程式
+  （`setsid`、系統服務）也不受影響。
+- 不保存任何東西：金鑰只存在 agent 的記憶體中，每次啟動都會產生新的 code，兩端都不寫入檔案。
+  agent 會把 code 印到 stderr：若重新導向到檔案，檔案裡就會有這組 code。
 
-## 加密
+## 安全性
 
-agent 與 master 之間使用 Noise `NKpsk2_25519_ChaChaPoly_BLAKE2s`
+使用 Noise `NKpsk0_25519_ChaChaPoly_BLAKE2s`
 （X25519、ChaCha20-Poly1305、BLAKE2s，與 WireGuard 相同的基礎元件）：
 
-- join code 內含 master 的公鑰：agent 只會跟這個 master 通訊。
-- join code 也內含一把專屬於該伺服器的 256 位元隨機金鑰（PSK）；能完成握手，就證明 agent
-  持有這個 join code。每個伺服器名稱各有自己的 join code。
-- 每次連線都使用新的臨時金鑰（前向保密）；PSK 讓錄下的流量即使在 X25519 日後被破解時仍然安全。
+- access code 內含 agent 的公鑰，因此 `exec` 只會跟這個 agent 通訊；也內含一把 256 位元
+  隨機金鑰（PSK）：對方若沒有這把金鑰，agent 不會回應，直接中斷連線。
+- 重送錄下的握手訊息沒有用：指令本身必須以該次連線的新金鑰加密，這些金鑰也提供前向保密。
 - 每則訊息都經過驗證並帶有序號：被竄改、重送、調換順序或遺失的資料都會讓連線中斷。
   指令的 stdin 只有在收到經過驗證的結束訊號時才會送出 EOF；若連線先中斷，指令會被終止。
-- 在 master 那台機器上，CLI 與 MCP 透過位於 0700 目錄中的 unix socket 與常駐程式溝通
-  （`$XDG_RUNTIME_DIR/minion/` 或 `/tmp/minion-<uid>/`；可用 `MINION_SOCKET` 指定；
-  路徑長度須小於 108 個字元）。
+- 未驗證的連線最多 64 個，每個最多 10 秒。握手訊息最大 1 KiB，其他訊息最大 1 MiB。
+  大量連線可能讓你連不上，但無法藉此執行任何指令；若有這個顧慮，請限制只有你的位址能連到該埠。
 
-防止濫用的限制：每個來源位址最多 8 個未驗證連線（全部最多 256 個），握手須在 10 秒內完成，
-每個封包最大 4 MiB，每個 agent 同時最多 256 個指令。agent 回報的文字在顯示或交給 Claude 前，
-會先移除控制字元。
-
-能使用 master 的人（也就是你在那台機器上的帳號）可以在所有已連線的伺服器上執行 root 指令。
-在 master 重啟之前，join code 應該像密碼一樣保管。
-
-## Claude Code 工具（`minion mcp`）
-
-| 工具 | 功能 |
-|------|------|
-| `list_hosts` | 已連線的伺服器：OS、架構、uid |
-| `exec` | 執行 shell 指令；回傳結束碼與 stdout/stderr（輸出過長時保留前 8 KB 與後 24 KB） |
-| `read_file` | 讀取文字檔並附行號，`offset` / `limit` |
-| `write_file` | 先寫入暫存檔再建立／覆寫；既有檔案保留原擁有者與權限；可選 `mode`、`make_dirs` |
-| `edit_file` | 精確字串取代（除非指定 `replace_all`，否則必須唯一） |
-| `job_start` / `job_status` / `job_list` / `job_kill` | 背景指令，可在呼叫結束後持續執行 |
+任何持有 code 又連得到該埠的人，都能以執行 agent 的使用者身分（通常是 root）執行指令：
+在 agent 停止之前，code 應該像密碼一樣保管。
 
 ## 建置
 
