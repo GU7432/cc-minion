@@ -44,6 +44,33 @@ minion exec -t 0 203.0.113.5 -- apt-get -y upgrade     # 不限時間；Claude �
 - 使用其他埠：`agent --listen 0.0.0.0:9000`，再執行 `minion exec HOST:9000 -- …`。
 - `exec` 會串流輸出，並以遠端的結束碼結束（逾時為 124，被訊號 N 終止為 128+N，
   minion 自身錯誤為 255）。預設逾時 600 秒（`-t 0` 表示不設限）。
+- 可以同時執行多個指令，每個指令各用一條連線。
+
+## 觀看執行中的指令、長時間的指令
+
+agent 執行的每個指令都是一個有編號的 job。指令執行期間與結束後 30 分鐘內，agent 會在
+記憶體中保留它最後 1 MiB 的輸出。
+
+```sh
+minion watch 203.0.113.5            # 給人看，開在另一個終端機：即時顯示每個指令和它的
+                                    # 輸出，每行標上 [JOB]；Ctrl+C 結束
+minion watch 203.0.113.5 3          # 只看 job 3，直到它結束（以它的結束碼結束）
+minion ps 203.0.113.5               # 列出 job、狀態與最後一行輸出
+
+# 給 Claude（或任何 AI agent）：啟動後立即返回，之後再回來查看
+minion exec --detach 203.0.113.5 -- apt-get -y upgrade    # 印出 job 編號，例如 3
+minion logs 203.0.113.5 3 --wait 60  # 最多等 60 秒讓它結束，再印出目前為止的輸出；
+                                     # 最後一行說明狀態與下一次用的 --since
+minion logs 203.0.113.5 3 --since 48213 --wait 60          # 只取新的輸出
+minion kill 203.0.113.5 3
+```
+
+- 很多程式（Python、大多數 C 程式）在輸出不是終端機時會整塊緩衝，結束前什麼都看不到。
+  `exec --tty` 讓指令的 stdout 接到一個終端機，它們就會逐行輸出；stderr 仍分開。同時會
+  設定 `TERM=dumb` 和 `PAGER=cat`，避免顏色碼與分頁程式。Windows agent 尚不支援。
+- detached 的指令會執行到結束、逾時（`-t`，預設 600 秒）或被 `kill` 為止，不受 `exec`
+  停止影響；不能搭配 `--stdin`。
+- `watch`、`logs`、`ps` 和 `exec` 一樣需要 access code，而且只會讀取。
 
 ## Windows 伺服器
 
@@ -66,12 +93,13 @@ New-NetFirewallRule -DisplayName minion -Direction Inbound -Protocol TCP -LocalP
 ## 停止時會發生什麼事
 
 - **每個指令使用獨立的連線。** `minion exec` 一停止（Ctrl+C、被終止或網路中斷），agent
-  就會終止該指令的整個 process group。若網路無聲無息地斷掉，大約 60 秒後會偵測到。
+  就會終止該指令的整個 process group（以 `--detach` 啟動的除外）。若網路無聲無息地斷掉，
+  大約 60 秒後會偵測到。`minion kill` 可以停止任何 job。
 - **agent 停止時**（Ctrl+C、SIGTERM 或關閉終端機），正在執行的指令也會一併停止。
   （若對 agent 使用 `kill -9`，它就沒有機會終止這些指令。）
 - 指令正常結束後留在背景的程式（`foo &`）會繼續執行；自行建立 session 的程式
   （`setsid`、系統服務）也不受影響。
-- 不保存任何東西：金鑰只存在 agent 的記憶體中，每次啟動都會產生新的 code，兩端都不寫入檔案。
+- 不保存任何東西：金鑰和 job 的輸出只存在 agent 的記憶體中，每次啟動都會產生新的 code，兩端都不寫入檔案。
   agent 會把 code 印到 stderr：若重新導向到檔案，檔案裡就會有這組 code。
 
 ## 安全性

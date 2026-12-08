@@ -25,7 +25,7 @@ use snow::StatelessTransportState;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const PARAMS: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
-const PROLOGUE: &[u8] = b"minion/3";
+const PROLOGUE: &[u8] = b"minion/4";
 const NOISE_MAX: usize = 65535;
 const PLAIN_MAX: usize = NOISE_MAX - 16;
 /// Port agents listen on by default.
@@ -285,11 +285,22 @@ pub enum Stream {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ToAgent {
     /// First message: run `cmd` with `/bin/sh -c`, or PowerShell on Windows (`timeout_secs` 0 = no limit). With
-    /// `stdin`, data follows as `Stdin` + `StdinEnd`.
-    Exec { cmd: String, timeout_secs: u64, cwd: Option<String>, stdin: bool },
+    /// `stdin`, data follows as `Stdin` + `StdinEnd`. With `tty`, the command's stdout is a
+    /// terminal. With `detach`, the agent answers `Started` and the command runs on without
+    /// this connection.
+    Exec { cmd: String, timeout_secs: u64, cwd: Option<String>, stdin: bool, tty: bool, detach: bool },
     Stdin { data: String },
     StdinEnd,
     Ping,
+    /// First message: list the jobs (answer: `Jobs`).
+    List,
+    /// First message: a job's output from byte `since` on (`None`: all that is kept), after
+    /// waiting up to `wait_secs` for the job to end (answer: `Output`s, then `LogsEnd`).
+    Logs { job: u64, since: Option<u64>, wait_secs: u64 },
+    /// First message: follow what all jobs do, or one until it ends (answer: `Job*` events).
+    Watch { job: Option<u64> },
+    /// First message: stop a job (answer: `Killed`).
+    Kill { job: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +308,9 @@ pub struct ExitStatus {
     pub code: Option<i32>,
     pub signal: Option<i32>,
     pub timed_out: bool,
+    /// Stopped by `minion kill`.
+    #[serde(default)]
+    pub killed: bool,
 }
 
 impl ExitStatus {
@@ -313,6 +327,30 @@ impl ExitStatus {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum JobState {
+    Running,
+    Exited { status: ExitStatus },
+    /// Could not run, or stopped because its client went away.
+    Failed { message: String },
+}
+
+/// What `ps` shows about a job. Strings come from the agent: clean them before printing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub id: u64,
+    pub cmd: String,
+    pub detached: bool,
+    pub tty: bool,
+    /// Seconds it has run, or ran.
+    pub secs: u64,
+    /// Output so far, in bytes.
+    pub bytes: u64,
+    pub state: JobState,
+    pub last_line: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ToClient {
@@ -321,6 +359,18 @@ pub enum ToClient {
     Exit { status: ExitStatus },
     Error { message: String },
     Ping,
+    /// First answer to `Exec`: the command's job number.
+    Started { job: u64 },
+    Jobs { jobs: Vec<JobInfo> },
+    /// After a job's `Output`s: `next` is the `since` that continues from here; `dropped`
+    /// bytes before what was sent are no longer kept.
+    LogsEnd { job: JobInfo, next: u64, dropped: u64 },
+    Killed { job: JobInfo },
+    JobStart { job: JobInfo },
+    JobOutput { job: u64, stream: Stream, data: String },
+    JobEnd { job: JobInfo },
+    /// A watcher fell behind and missed this many events.
+    Lagged { events: u64 },
 }
 
 #[cfg(test)]

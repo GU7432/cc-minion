@@ -2,9 +2,11 @@
 //! everything they start can be stopped together.
 
 use std::ffi::c_void;
+use std::process::Stdio;
 use std::ptr::null;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use tokio::io::AsyncRead;
 use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -61,6 +63,11 @@ pub fn shell(cmd: &str) -> Command {
     c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
         .arg(wire::b64(&utf16));
     c
+}
+
+/// Not available on Windows agents yet.
+pub fn pty() -> Result<(Stdio, Box<dyn AsyncRead + Unpin + Send>)> {
+    bail!("--tty is not supported by Windows agents")
 }
 
 pub fn signal_of(_: &std::process::ExitStatus) -> Option<i32> {

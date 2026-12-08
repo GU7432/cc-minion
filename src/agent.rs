@@ -3,6 +3,7 @@
 //! command. Keys live in memory only (each start makes a new access code) and nothing is
 //! written to disk.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -13,10 +14,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::ChildStdin;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 
+use crate::jobs::{self, Event, Job, Jobs};
 use crate::sys::{self, Group};
-use crate::wire::{self, AgentKeys, ExitStatus, Rx, Stream, ToAgent, ToClient, Tx};
+use crate::wire::{self, AgentKeys, ExitStatus, JobState, Rx, Stream, ToAgent, ToClient, Tx};
 
 macro_rules! log {
     ($($t:tt)*) => { eprintln!("[minion agent] {}", format!($($t)*)) };
@@ -31,7 +33,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
     let keys = Arc::new(AgentKeys::generate()?);
     print_instructions(&keys, tcp.local_addr()?);
     tokio::select! {
-        _ = accept(tcp, keys) => {}
+        _ = accept(tcp, keys, Arc::new(Jobs::new())) => {}
         r = sys::shutdown_signal() => r?,
     }
     log!("stopping");
@@ -53,6 +55,7 @@ fn print_instructions(keys: &AgentKeys, listen: SocketAddr) {
     eprintln!(
         "\nOn the machine where Claude runs:\n\n    \
          MINION_CODE={} minion exec {addr} -- whoami\n{shell}\n\
+         To watch what runs, live (with MINION_CODE set):  minion watch {addr}\n\n\
          Keep the code private: it lets its holder run commands here as {who} until \
          this agent stops.\n",
         keys.code().encode(),
@@ -61,7 +64,7 @@ fn print_instructions(keys: &AgentKeys, listen: SocketAddr) {
 
 // ------------------------------------------------------------------ connections
 
-async fn accept(tcp: TcpListener, keys: Arc<AgentKeys>) {
+async fn accept(tcp: TcpListener, keys: Arc<AgentKeys>, jobs: Arc<Jobs>) {
     let unauthed = Arc::new(Semaphore::new(UNAUTHED_MAX));
     loop {
         let (s, addr) = match tcp.accept().await {
@@ -74,13 +77,13 @@ async fn accept(tcp: TcpListener, keys: Arc<AgentKeys>) {
             }
         };
         let Ok(permit) = unauthed.clone().try_acquire_owned() else { continue }; // drops the socket
-        let keys = keys.clone();
+        let (keys, jobs) = (keys.clone(), jobs.clone());
         tokio::spawn(async move {
             let authed = tokio::time::timeout(AUTH_DEADLINE, authenticate(s, &keys)).await;
             drop(permit);
             match authed {
                 Ok(Ok((s, tx, rx, first))) => {
-                    if let Err(e) = serve(s, tx, rx, first, addr).await {
+                    if let Err(e) = serve(s, tx, rx, first, addr, jobs).await {
                         log!("{addr}: {e:#}");
                     }
                 }
@@ -100,22 +103,83 @@ async fn authenticate(mut s: TcpStream, keys: &AgentKeys) -> Result<(TcpStream, 
     Ok((s, tx, rx, first))
 }
 
-/// Run the one command of an authenticated connection.
-async fn serve(s: TcpStream, tx: Tx, mut rx: Rx, first: ToAgent, addr: SocketAddr) -> Result<()> {
-    let ToAgent::Exec { cmd, timeout_secs, cwd, stdin } = first else { bail!("expected a command") };
-    log!("{addr} runs: {cmd}");
+/// Answer the one request of an authenticated connection.
+async fn serve(s: TcpStream, tx: Tx, mut rx: Rx, first: ToAgent, addr: SocketAddr, jobs: Arc<Jobs>) -> Result<()> {
     let (mut r, w) = s.into_split();
     // Bounded: output faster than the link is slowed through the command's pipe.
     let (out, out_rx) = mpsc::channel(64);
     let writer = tokio::spawn(send_all(w, tx, out_rx));
 
-    let last = exec(&cmd, timeout_secs, cwd, stdin, &out, &mut r, &mut rx).await;
-    match &last {
-        ToClient::Exit { status } => log!("{addr} done: status {}", status.status()),
-        ToClient::Error { message } => log!("{addr} failed: {message}"),
-        _ => {}
+    // Errors go to the client as the last message.
+    let last: Result<Option<ToClient>> = async { Ok(match first {
+        ToAgent::Exec { cmd, timeout_secs, cwd, stdin, tty, detach } => {
+            if detach && stdin {
+                bail!("--stdin and --detach don't go together");
+            }
+            let job = jobs.create(cmd.clone(), detach, tty);
+            let how = if detach { " (detached)" } else { "" };
+            log!("{addr} runs job {}{how}: {cmd}", job.id);
+            let _ = out.send(ToClient::Started { job: job.id }).await;
+            let spec = Spec { cmd, timeout_secs, cwd, stdin, tty };
+            if detach {
+                tokio::spawn(async move {
+                    let end = run_job(&job, spec, None).await;
+                    finish(&job, end);
+                });
+                None
+            } else {
+                let end = run_job(&job, spec, Some(Link { out: &out, r: &mut r, rx: &mut rx })).await;
+                finish(&job, end.clone());
+                Some(match end {
+                    JobState::Exited { status } => ToClient::Exit { status },
+                    JobState::Failed { message } => ToClient::Error { message },
+                    JobState::Running => unreachable!(),
+                })
+            }
+        }
+        ToAgent::List => Some(ToClient::Jobs { jobs: jobs.all().iter().map(|j| j.info()).collect() }),
+        ToAgent::Logs { job, since, wait_secs } => {
+            let job = find(&jobs, job)?;
+            let mut no_input = None;
+            tokio::select! {
+                _ = job.wait_done(Duration::from_secs(wait_secs)) => {}
+                e = receive(&mut r, &mut rx, &mut no_input) => return Err(e),
+            }
+            let v = job.view(since);
+            for c in v.chunks {
+                if out.send(ToClient::Output { stream: c.stream, data: wire::b64(&c.data) }).await.is_err() {
+                    break;
+                }
+            }
+            Some(ToClient::LogsEnd { job: job.info(), next: v.next, dropped: v.dropped })
+        }
+        ToAgent::Watch { job } => {
+            log!("{addr} watches {}", job.map_or("all jobs".into(), |j| format!("job {j}")));
+            let mut no_input = None;
+            tokio::select! {
+                r = watch(&jobs, job, &out) => r.err().map(|e| ToClient::Error { message: format!("{e:#}") }),
+                _ = receive(&mut r, &mut rx, &mut no_input) => None,
+            }
+        }
+        ToAgent::Kill { job } => {
+            let job = find(&jobs, job)?;
+            if !job.kill() {
+                bail!("job {} has already ended", job.id);
+            }
+            log!("{addr} stops job {}", job.id);
+            job.wait_done(Duration::from_secs(10)).await;
+            Some(ToClient::Killed { job: job.info() })
+        }
+        _ => bail!("expected a request"),
+    }) }
+    .await;
+    let last = last.unwrap_or_else(|e| {
+        log!("{addr}: {e:#}");
+        Some(ToClient::Error { message: format!("{e:#}") })
+    });
+    if let Some(last) = last {
+        let _ = out.send(last).await;
     }
-    let _ = out.send(last).await;
     drop(out); // the writer finishes once everything is sent
     let _ = writer.await;
 
@@ -125,6 +189,21 @@ async fn serve(s: TcpStream, tx: Tx, mut rx: Rx, first: ToAgent, addr: SocketAdd
     let drain = async { while let Ok(1..) = r.read(&mut buf).await {} };
     let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
     Ok(())
+}
+
+fn find(jobs: &Jobs, id: u64) -> Result<Arc<Job>> {
+    jobs.get(id).ok_or_else(|| {
+        anyhow!("no job {id} on this agent (ended jobs are forgotten after {} minutes)", jobs::KEEP_ENDED.as_secs() / 60)
+    })
+}
+
+fn finish(job: &Arc<Job>, end: JobState) {
+    match &end {
+        JobState::Exited { status } => log!("job {} done: status {}", job.id, status.status()),
+        JobState::Failed { message } => log!("job {} failed: {message}", job.id),
+        JobState::Running => {}
+    }
+    job.finish(end);
 }
 
 async fn send_all(mut w: OwnedWriteHalf, mut tx: Tx, mut out: mpsc::Receiver<ToClient>) {
@@ -143,51 +222,141 @@ async fn send_all(mut w: OwnedWriteHalf, mut tx: Tx, mut out: mpsc::Receiver<ToC
     }
 }
 
+/// Send what jobs do: first what is going on now, then events as they come. With `only`,
+/// just that job, until it ends.
+async fn watch(jobs: &Jobs, only: Option<u64>, out: &mpsc::Sender<ToClient>) -> Result<()> {
+    let send = |m| async { out.send(m).await.map_err(|_| anyhow!("client gone")) };
+    let mut events = jobs.subscribe();
+    let list = match only {
+        Some(id) => vec![find(jobs, id)?],
+        None => jobs.all(),
+    };
+    // Where each job stood when we looked, so events from before then aren't sent twice.
+    let mut seen = HashMap::new();
+    for job in list {
+        let v = job.view(None);
+        seen.insert(job.id, (v.next, v.ended));
+        if v.ended && only.is_none() {
+            continue;
+        }
+        send(ToClient::JobStart { job: job.info() }).await?;
+        for c in v.chunks {
+            send(ToClient::JobOutput { job: job.id, stream: c.stream, data: wire::b64(&c.data) }).await?;
+        }
+        if v.ended {
+            return send(ToClient::JobEnd { job: job.info() }).await;
+        }
+    }
+    let wanted = |id: u64| only.is_none_or(|o| o == id);
+    loop {
+        match events.recv().await {
+            Ok(Event::Start(job)) if wanted(job.id) && !seen.contains_key(&job.id) => {
+                send(ToClient::JobStart { job: job.info() }).await?;
+            }
+            Ok(Event::Output { job, chunk }) if wanted(job) && seen.get(&job).is_none_or(|s| chunk.offset >= s.0) => {
+                send(ToClient::JobOutput { job, stream: chunk.stream, data: wire::b64(&chunk.data) }).await?;
+            }
+            Ok(Event::End(job)) if wanted(job.id) && !seen.get(&job.id).is_some_and(|s| s.1) => {
+                send(ToClient::JobEnd { job: job.info() }).await?;
+                if only.is_some() {
+                    return Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(n)) => send(ToClient::Lagged { events: n }).await?,
+            Err(broadcast::error::RecvError::Closed) => return Ok(()),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ commands
 
-async fn exec(
-    cmd: &str,
+struct Spec {
+    cmd: String,
     timeout_secs: u64,
     cwd: Option<String>,
     stdin: bool,
-    out: &mpsc::Sender<ToClient>,
-    r: &mut OwnedReadHalf,
-    rx: &mut Rx,
-) -> ToClient {
-    let mut c = sys::shell(cmd);
-    c.stdin(if stdin { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_remove("MINION_CODE")
-        .kill_on_drop(true);
-    if let Some(d) = &cwd {
-        c.current_dir(d);
-    }
-    let mut child = match c.spawn() {
-        Ok(ch) => ch,
-        Err(e) => return ToClient::Error { message: format!("cannot start the command: {e}") },
+    tty: bool,
+}
+
+/// The connection of a command that isn't detached: it gets the output and feeds stdin,
+/// and the command is stopped when it goes away.
+struct Link<'a> {
+    out: &'a mpsc::Sender<ToClient>,
+    r: &'a mut OwnedReadHalf,
+    rx: &'a mut Rx,
+}
+
+async fn run_job(job: &Arc<Job>, spec: Spec, link: Option<Link<'_>>) -> JobState {
+    let failed = |message| JobState::Failed { message };
+    let (stdout, terminal) = if spec.tty {
+        match sys::pty() {
+            Ok((slave, master)) => (slave, Some(master)),
+            Err(e) => return failed(format!("cannot make a terminal: {e:#}")),
+        }
+    } else {
+        (Stdio::piped(), None)
+    };
+    // `c` holds our copy of the terminal's command side; it must close for EOF to come.
+    let mut child = {
+        let mut c = sys::shell(&spec.cmd);
+        c.stdin(if spec.stdin { Stdio::piped() } else { Stdio::null() })
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .env_remove("MINION_CODE")
+            .kill_on_drop(true);
+        if spec.tty {
+            // No colours, progress bars or pagers waiting for a key.
+            for (k, v) in [("TERM", "dumb"), ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("SYSTEMD_PAGER", "cat")] {
+                c.env(k, v);
+            }
+        }
+        if let Some(d) = &spec.cwd {
+            c.current_dir(d);
+        }
+        match c.spawn() {
+            Ok(ch) => ch,
+            Err(e) => return failed(format!("cannot start the command: {e}")),
+        }
+    };
+    let stdout: Box<dyn AsyncRead + Unpin + Send> = match terminal {
+        Some(t) => t,
+        None => Box::new(child.stdout.take().unwrap()),
     };
     // Held until the command has ended: on a lost connection it must be stopped, not see
     // EOF and act on truncated input.
     let mut input = child.stdin.take();
     let mut group = Group::new(&child);
     let (exited_tx, exited) = watch::channel(false);
-    let r_out = tokio::spawn(pipe(child.stdout.take().unwrap(), Stream::Stdout, out.clone(), exited.clone()));
-    let r_err = tokio::spawn(pipe(child.stderr.take().unwrap(), Stream::Stderr, out.clone(), exited));
+    let out = link.as_ref().map(|l| l.out.clone());
+    let r_out = tokio::spawn(pipe(stdout, Stream::Stdout, job.clone(), out.clone(), exited.clone()));
+    let r_err = tokio::spawn(pipe(child.stderr.take().unwrap(), Stream::Stderr, job.clone(), out, exited));
 
     let deadline = async {
-        match timeout_secs {
+        match spec.timeout_secs {
             0 => std::future::pending().await,
             t => tokio::time::sleep(Duration::from_secs(t)).await,
         }
     };
-    let mut timed_out = false;
-    let mut lost = None;
+    let mut kill = job.kill_requested();
+    let killed = async {
+        let _ = kill.wait_for(|k| *k).await;
+    };
+    let client = async {
+        match link {
+            Some(l) => tokio::select! {
+                e = receive(l.r, l.rx, &mut input) => e,
+                _ = l.out.closed() => anyhow!("cannot send"),
+            },
+            None => std::future::pending().await,
+        }
+    };
+    let (mut timed_out, mut stopped, mut lost) = (false, false, None);
     let mut status = tokio::select! {
         s = child.wait() => Some(s),
         _ = deadline => { timed_out = true; None }
-        e = receive(r, rx, &mut input) => { lost = Some(e); None }
-        _ = out.closed() => { lost = Some(anyhow!("cannot send")); None }
+        _ = killed => { stopped = true; None }
+        e = client => { lost = Some(e); None }
     };
     if status.is_none() {
         status = Some(group.terminate(&mut child).await);
@@ -198,14 +367,14 @@ async fn exec(
         // Nobody is left to read the output.
         r_out.abort();
         r_err.abort();
-        return ToClient::Error { message: format!("client gone, command stopped: {e:#}") };
+        return failed(format!("client gone, command stopped: {e:#}"));
     }
     let _ = tokio::join!(r_out, r_err);
     match status.unwrap() {
-        Ok(s) => ToClient::Exit {
-            status: ExitStatus { code: s.code(), signal: sys::signal_of(&s), timed_out },
+        Ok(s) => JobState::Exited {
+            status: ExitStatus { code: s.code(), signal: sys::signal_of(&s), timed_out, killed: stopped },
         },
-        Err(e) => ToClient::Error { message: format!("wait failed: {e}") },
+        Err(e) => failed(format!("wait failed: {e}")),
     }
 }
 
@@ -226,7 +395,7 @@ async fn receive(r: &mut OwnedReadHalf, rx: &mut Rx, input: &mut Option<ChildStd
                 }
                 ToAgent::StdinEnd => *input = None,
                 ToAgent::Ping => {}
-                ToAgent::Exec { .. } => bail!("unexpected second command"),
+                _ => bail!("unexpected second request"),
             }
         }
     }
@@ -237,13 +406,14 @@ async fn receive(r: &mut OwnedReadHalf, rx: &mut Rx, input: &mut Option<ChildStd
     }
 }
 
-/// Forward output until EOF. Background children (`foo &`) can keep the pipe open after
+/// Keep and forward output until EOF. Background children (`foo &`) can keep the pipe open after
 /// the command exits; from then on only forward what is already in the pipe. Waiting for
 /// a slow client doesn't count, so its output isn't cut short.
 async fn pipe(
     mut r: impl AsyncRead + Unpin,
     stream: Stream,
-    out: mpsc::Sender<ToClient>,
+    job: Arc<Job>,
+    mut out: Option<mpsc::Sender<ToClient>>,
     mut exited: watch::Receiver<bool>,
 ) {
     let mut buf = vec![0u8; wire::CHUNK];
@@ -263,8 +433,11 @@ async fn pipe(
             }
         };
         let Ok(n @ 1..) = n else { return };
-        if out.send(ToClient::Output { stream, data: wire::b64(&buf[..n]) }).await.is_err() {
-            return;
+        job.append(stream, &buf[..n]);
+        if let Some(o) = &out
+            && o.send(ToClient::Output { stream, data: wire::b64(&buf[..n]) }).await.is_err()
+        {
+            out = None;
         }
         if done {
             left = left.saturating_sub(n);

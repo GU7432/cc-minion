@@ -1,9 +1,16 @@
 //! The agent's Unix side: commands run by `/bin/sh -c` in their own process group.
 
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -87,6 +94,67 @@ impl Drop for Group {
     fn drop(&mut self) {
         if self.armed {
             self.kill(libc::SIGKILL);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ terminal
+
+/// A pseudo-terminal for a command's stdout: what it writes there is read from the
+/// returned reader. Programs then write line by line instead of in large blocks. It is not
+/// the command's controlling terminal, so nothing can wait for keyboard input on it.
+pub fn pty() -> Result<(Stdio, Box<dyn AsyncRead + Unpin + Send>)> {
+    fn check(r: libc::c_int) -> io::Result<libc::c_int> {
+        if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) }
+    }
+    // SAFETY: plain libc calls on descriptors opened here (close-on-exec from the start,
+    // so commands started meanwhile by other connections don't inherit them).
+    unsafe {
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let master = OwnedFd::from_raw_fd(check(libc::posix_openpt(flags | libc::O_NONBLOCK))?);
+        check(libc::grantpt(master.as_raw_fd()))?;
+        check(libc::unlockpt(master.as_raw_fd()))?;
+        let mut name = [0 as libc::c_char; 128];
+        let r = libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len());
+        if r != 0 {
+            return Err(io::Error::from_raw_os_error(r).into());
+        }
+        let slave = OwnedFd::from_raw_fd(check(libc::open(name.as_ptr(), flags))?);
+        // "\n" stays "\n" (not "\r\n"); a wide terminal, so lines aren't cut short.
+        let mut t: libc::termios = std::mem::zeroed();
+        check(libc::tcgetattr(slave.as_raw_fd(), &mut t))?;
+        t.c_oflag &= !libc::OPOST;
+        check(libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &t))?;
+        let size = libc::winsize { ws_row: 50, ws_col: 200, ws_xpixel: 0, ws_ypixel: 0 };
+        check(libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size))?;
+        // `master` stays open for as long as the AsyncFd owns it.
+        let reader = PtyReader(AsyncFd::register(master).map_err(io::Error::from).context("pseudo-terminal")?);
+        Ok((Stdio::from(slave), Box::new(reader)))
+    }
+}
+
+struct PtyReader(AsyncFd<OwnedFd>);
+
+impl AsyncRead for PtyReader {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let mut guard = ready!(self.0.poll_read_ready(cx))?;
+            let space = buf.initialize_unfilled();
+            // SAFETY: reads into initialized memory of the given length.
+            let r = guard.try_io(|fd| {
+                let n = unsafe { libc::read(fd.as_raw_fd(), space.as_mut_ptr().cast(), space.len()) };
+                if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+            });
+            match r {
+                Ok(Ok(n)) => {
+                    buf.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                // Linux reports EIO once every process has closed the other end: EOF.
+                Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => return Poll::Ready(Ok(())),
+                Ok(Err(e)) => return Poll::Ready(Err(e)),
+                Err(_would_block) => continue,
+            }
         }
     }
 }

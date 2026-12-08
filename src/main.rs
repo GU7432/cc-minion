@@ -4,9 +4,11 @@
 //!   sudo ./minion agent                                 on the server, while needed
 //!                                                       (Windows: from an elevated terminal)
 //!   MINION_CODE=mc3_… minion exec HOST -- COMMAND       on Claude's machine
+//!   MINION_CODE=mc3_… minion watch HOST                 to see what runs, live
 
 mod agent;
 mod client;
+mod jobs;
 #[cfg_attr(unix, path = "sys_unix.rs")]
 #[cfg_attr(windows, path = "sys_windows.rs")]
 mod sys;
@@ -53,10 +55,55 @@ enum Cmd {
         /// Stream this process's stdin to the command.
         #[arg(long)]
         stdin: bool,
+        /// Give the command a terminal as stdout, so programs print line by line instead of
+        /// in blocks (also: TERM=dumb, no pagers). Not on Windows agents.
+        #[arg(long)]
+        tty: bool,
+        /// Start the command and return at once with its job number; it runs on after this
+        /// process ends (still until its timeout). See `logs`, `watch`, `kill`.
+        #[arg(long, conflicts_with = "stdin")]
+        detach: bool,
         /// The command; words are joined with spaces and run by /bin/sh -c (by PowerShell
         /// on a Windows agent).
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+    /// List the agent's jobs: running ones and those that ended in the last 30 minutes.
+    Ps {
+        /// HOST or HOST:PORT of the agent.
+        host: String,
+    },
+    /// Print a job's output (the last 1 MiB is kept), then a line about its state.
+    ///
+    /// For new output only, pass the --since value that the previous call suggested.
+    Logs {
+        /// HOST or HOST:PORT of the agent.
+        host: String,
+        /// Job number (see `ps`).
+        job: u64,
+        /// Only output after this many bytes.
+        #[arg(long)]
+        since: Option<u64>,
+        /// First wait up to this many seconds for the job to end.
+        #[arg(short, long, default_value_t = 0)]
+        wait: u64,
+    },
+    /// Show live what commands run on the agent and what they print, for people to watch.
+    ///
+    /// Without JOB: all jobs, until stopped (Ctrl+C), each line tagged with its job number.
+    /// With JOB: that job's output until it ends, then exit with its status.
+    Watch {
+        /// HOST or HOST:PORT of the agent.
+        host: String,
+        /// Only this job.
+        job: Option<u64>,
+    },
+    /// Stop a job (and everything it started), whoever started it.
+    Kill {
+        /// HOST or HOST:PORT of the agent.
+        host: String,
+        /// Job number (see `ps`).
+        job: u64,
     },
 }
 
@@ -75,13 +122,14 @@ async fn run(cmd: Cmd) -> Result<i32> {
     match cmd {
         // Returning normally drops the agent's tasks, which stops running commands.
         Cmd::Agent { listen } => agent::run(listen).await.map(|_| 0),
-        Cmd::Exec { host, timeout, cwd, stdin, command } => {
-            let status = client::exec(&host, command.join(" "), timeout, cwd, stdin).await?;
-            if status.timed_out {
-                eprintln!("minion: remote command timed out and was killed");
-            }
+        Cmd::Exec { host, timeout, cwd, stdin, tty, detach, command } => {
+            let status = client::exec(&host, command.join(" "), timeout, cwd, stdin, tty, detach).await?;
             // Exit right here: a blocked read of our stdin would hold up a normal return.
-            std::process::exit(status.status().into())
+            std::process::exit(status)
         }
+        Cmd::Ps { host } => client::ps(&host).await,
+        Cmd::Logs { host, job, since, wait } => client::logs(&host, job, since, wait).await,
+        Cmd::Watch { host, job } => client::watch(&host, job).await,
+        Cmd::Kill { host, job } => client::kill(&host, job).await,
     }
 }
