@@ -74,6 +74,24 @@ minion kill 203.0.113.5 3
   until `exec` stops; it can't take `--stdin`.
 - `watch`, `logs` and `ps` need the access code like `exec`, and only read.
 
+## As MCP tools
+
+`minion mcp` is an [MCP](https://modelcontextprotocol.io) server: AI tools start it and
+get the tools `minion_exec`, `minion_logs`, `minion_ps` and `minion_kill`, without a shell.
+`minion_exec` waits up to `wait_secs` (60) for the command; a longer one keeps running as a
+job that `minion_logs` follows. Output comes as plain text (no colours or progress bar
+redraws), at most 32 KiB per call.
+
+```sh
+read -rs MINION_CODE && export MINION_CODE        # as above; the server inherits it
+claude mcp add minion -- minion mcp --host 203.0.113.5
+claude                                             # /mcp shows the server and its tools
+```
+
+Other tools take the same command in their MCP settings, e.g. JSON:
+`"minion": { "command": "/path/to/minion", "args": ["mcp", "--host", "203.0.113.5"] }`.
+Putting `MINION_CODE` in such settings (`env`, or `claude mcp add -e`) writes it to a file.
+
 ## Windows servers
 
 The agent also runs on Windows (`minion.exe`). Start it from an elevated terminal

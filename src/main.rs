@@ -9,6 +9,7 @@
 mod agent;
 mod client;
 mod jobs;
+mod mcp;
 #[cfg_attr(unix, path = "sys_unix.rs")]
 #[cfg_attr(windows, path = "sys_windows.rs")]
 mod sys;
@@ -105,6 +106,16 @@ enum Cmd {
         /// Job number (see `ps`).
         job: u64,
     },
+    /// Serve the Model Context Protocol on stdin/stdout, for AI tools such as Claude Code.
+    ///
+    /// Gives them the tools minion_exec, minion_logs, minion_ps and minion_kill. The access
+    /// code comes from MINION_CODE, as for the other commands. Example:
+    /// claude mcp add minion -- minion mcp --host 203.0.113.5
+    Mcp {
+        /// Agent the tools use when a call names none (also: MINION_HOST).
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -131,5 +142,6 @@ async fn run(cmd: Cmd) -> Result<i32> {
         Cmd::Logs { host, job, since, wait } => client::logs(&host, job, since, wait).await,
         Cmd::Watch { host, job } => client::watch(&host, job).await,
         Cmd::Kill { host, job } => client::kill(&host, job).await,
+        Cmd::Mcp { host } => mcp::serve(host).await,
     }
 }

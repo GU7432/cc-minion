@@ -1,11 +1,12 @@
 //! The commands that dial an agent: `exec`, `ps`, `logs`, `watch`, `kill`. Each makes one
-//! connection, sends one request and prints the answers.
+//! connection, sends one request and prints the answers. `session` is also what the MCP
+//! server uses.
 
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 
 use crate::wire::{self, AccessCode, ExitStatus, JobInfo, JobState, Rx, Stream, ToAgent, ToClient, Tx};
@@ -23,7 +24,8 @@ pub async fn exec(
     detach: bool,
 ) -> Result<i32> {
     let first = ToAgent::Exec { cmd, timeout_secs, cwd, stdin, tty, detach };
-    let status = session(host, first, stdin, |m| match m {
+    let input = stdin.then(|| Box::new(tokio::io::stdin()) as Input);
+    let status = session(host, first, input, |m| match m {
         ToClient::Started { job } if detach => {
             let h = wire::clean(host, 100);
             println!("{job}");
@@ -49,14 +51,25 @@ pub async fn exec(
 }
 
 pub async fn ps(host: &str) -> Result<i32> {
-    let jobs = session(host, ToAgent::List, false, |m| match m {
-        ToClient::Jobs { jobs } => Ok(Some(jobs)),
-        m => unexpected(m),
-    })
-    .await?;
+    let jobs = list(host).await?;
     if jobs.is_empty() {
         eprintln!("minion: no jobs");
     }
+    print!("{}", jobs_table(&jobs));
+    Ok(0)
+}
+
+pub(crate) async fn list(host: &str) -> Result<Vec<JobInfo>> {
+    session(host, ToAgent::List, None, |m| match m {
+        ToClient::Jobs { jobs } => Ok(Some(jobs)),
+        m => unexpected(m),
+    })
+    .await
+}
+
+/// One line per job, plus its last line of output.
+pub(crate) fn jobs_table(jobs: &[JobInfo]) -> String {
+    let mut t = String::new();
     for j in jobs {
         let mut flags = String::new();
         if j.detached {
@@ -65,17 +78,17 @@ pub async fn ps(host: &str) -> Result<i32> {
         if j.tty {
             flags.push_str(" [tty]");
         }
-        println!("{:>4}  {:<36}  {}{flags}", j.id, describe(&j), command(&j.cmd, 200));
+        t += &format!("{:>4}  {:<36}  {}{flags}\n", j.id, describe(j), command(&j.cmd, 200));
         if !j.last_line.is_empty() {
-            println!("      > {}", wire::clean(&j.last_line, 200));
+            t += &format!("      > {}\n", wire::clean(&j.last_line, 200));
         }
     }
-    Ok(0)
+    t
 }
 
 pub async fn logs(host: &str, job: u64, since: Option<u64>, wait_secs: u64) -> Result<i32> {
     let first = ToAgent::Logs { job, since, wait_secs };
-    let (info, next, dropped) = session(host, first, false, |m| match m {
+    let (info, next, dropped) = session(host, first, None, |m| match m {
         ToClient::Output { stream, data } => output(stream, &data).map(|_| None),
         ToClient::LogsEnd { job, next, dropped } => Ok(Some((job, next, dropped))),
         m => unexpected(m),
@@ -98,7 +111,7 @@ pub async fn logs(host: &str, job: u64, since: Option<u64>, wait_secs: u64) -> R
 
 pub async fn watch(host: &str, job: Option<u64>) -> Result<i32> {
     let mut p = Printer::new(job.is_none());
-    let end = session(host, ToAgent::Watch { job }, false, |m| match m {
+    let end = session(host, ToAgent::Watch { job }, None, |m| match m {
         ToClient::JobStart { job } => {
             p.line(job.id, &format!("$ {}  ({})", command(&job.cmd, 1000), describe(&job)));
             Ok(None)
@@ -123,23 +136,31 @@ pub async fn watch(host: &str, job: Option<u64>) -> Result<i32> {
 }
 
 pub async fn kill(host: &str, job: u64) -> Result<i32> {
-    let info = session(host, ToAgent::Kill { job }, false, |m| match m {
-        ToClient::Killed { job } => Ok(Some(job)),
-        m => unexpected(m),
-    })
-    .await?;
+    let info = stop(host, job).await?;
     eprintln!("minion: job {job} {}", describe(&info));
     Ok(0)
 }
 
+/// Stop a job; returns how it ended.
+pub(crate) async fn stop(host: &str, job: u64) -> Result<JobInfo> {
+    session(host, ToAgent::Kill { job }, None, |m| match m {
+        ToClient::Killed { job } => Ok(Some(job)),
+        m => unexpected(m),
+    })
+    .await
+}
+
 // ------------------------------------------------------------------ connection
 
+/// Data for a command's stdin.
+pub(crate) type Input = Box<dyn AsyncRead + Unpin + Send>;
+
 /// Dial, send `first`, and hand each answer to `on` until it returns a result. Pings go
-/// out meanwhile, and with `stdin` so does this process's stdin.
-async fn session<T>(
+/// out meanwhile, and so does `input` if given (then `first` must ask for stdin).
+pub(crate) async fn session<T>(
     host: &str,
     first: ToAgent,
-    stdin: bool,
+    input: Option<Input>,
     mut on: impl FnMut(ToClient) -> Result<Option<T>>,
 ) -> Result<T> {
     let code = std::env::var("MINION_CODE")
@@ -158,7 +179,7 @@ async fn session<T>(
     // Reading and writing are separate loops, so a write never interrupts a half-read frame.
     let write = async {
         let mut ping = tokio::time::interval(wire::PING);
-        let mut input = stdin.then(tokio::io::stdin);
+        let mut input = input;
         let mut buf = vec![0u8; wire::CHUNK];
         loop {
             let msg = tokio::select! {
@@ -206,7 +227,7 @@ async fn dial(addr: &str, code: &AccessCode) -> Result<(TcpStream, Tx, Rx)> {
     Ok((tcp, tx, rx))
 }
 
-fn unexpected<T>(m: ToClient) -> Result<T> {
+pub(crate) fn unexpected<T>(m: ToClient) -> Result<T> {
     bail!("unexpected answer from the agent: {}", wire::clean(&format!("{m:?}"), 100))
 }
 
@@ -227,12 +248,12 @@ fn write_out(mut to: impl Write, data: &[u8]) -> Result<()> {
 }
 
 /// A command on one line, safe to print.
-fn command(cmd: &str, max: usize) -> String {
+pub(crate) fn command(cmd: &str, max: usize) -> String {
     wire::clean(&cmd.trim().replace('\n', " ↵ "), max)
 }
 
 /// A job's state in words, e.g. "running for 2m13s" or "exited with status 0 after 12s".
-fn describe(j: &JobInfo) -> String {
+pub(crate) fn describe(j: &JobInfo) -> String {
     let t = duration(j.secs);
     match &j.state {
         JobState::Running => format!("running for {t}"),

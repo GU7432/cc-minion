@@ -72,6 +72,23 @@ minion kill 203.0.113.5 3
   停止影響；不能搭配 `--stdin`。
 - `watch`、`logs`、`ps` 和 `exec` 一樣需要 access code，而且只會讀取。
 
+## 作為 MCP 工具
+
+`minion mcp` 是一個 [MCP](https://modelcontextprotocol.io) server：AI 工具啟動它之後，
+就能直接使用 `minion_exec`、`minion_logs`、`minion_ps`、`minion_kill` 這幾個工具，不必經過
+shell。`minion_exec` 最多等待 `wait_secs`（60 秒）讓指令結束；更久的指令會以 job 的形式
+繼續執行，再用 `minion_logs` 追蹤。輸出是純文字（去除顏色碼與進度條重繪），每次最多 32 KiB。
+
+```sh
+read -rs MINION_CODE && export MINION_CODE        # 同上；server 會繼承這個環境變數
+claude mcp add minion -- minion mcp --host 203.0.113.5
+claude                                             # 用 /mcp 查看 server 與工具
+```
+
+其他工具在 MCP 設定中填入相同的指令即可，例如 JSON：
+`"minion": { "command": "/path/to/minion", "args": ["mcp", "--host", "203.0.113.5"] }`。
+若把 `MINION_CODE` 寫進這類設定（`env`，或 `claude mcp add -e`），它就會被存進檔案。
+
 ## Windows 伺服器
 
 agent 也能在 Windows 上執行（`minion.exe`）。若需要系統管理員權限，請從提升權限的終端機
