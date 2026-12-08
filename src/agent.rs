@@ -4,7 +4,6 @@
 //! written to disk.
 
 use std::net::SocketAddr;
-use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,10 +12,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::process::ChildStdin;
 use tokio::sync::{Semaphore, mpsc, watch};
 
+use crate::sys::{self, Group};
 use crate::wire::{self, AgentKeys, ExitStatus, Rx, Stream, ToAgent, ToClient, Tx};
 
 macro_rules! log {
@@ -33,17 +32,16 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
     print_instructions(&keys, tcp.local_addr()?);
     tokio::select! {
         _ = accept(tcp, keys) => {}
-        r = shutdown_signal() => r?,
+        r = sys::shutdown_signal() => r?,
     }
     log!("stopping");
     Ok(())
 }
 
 fn print_instructions(keys: &AgentKeys, listen: SocketAddr) {
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if uid != 0 {
-        log!("not running as root (uid {uid}): commands run without root privileges");
+    let (warning, who) = sys::identity();
+    if let Some(w) = warning {
+        log!("{w}");
     }
     log!("listening on {listen}; Ctrl+C to stop");
     let addr = match (listen.ip().is_unspecified(), listen.port()) {
@@ -51,34 +49,14 @@ fn print_instructions(keys: &AgentKeys, listen: SocketAddr) {
         (true, port) => format!("SERVER_ADDRESS:{port}"),
         (false, _) => listen.to_string(),
     };
+    let shell = if cfg!(windows) { "\nCommands run in Windows PowerShell.\n" } else { "" };
     eprintln!(
         "\nOn the machine where Claude runs:\n\n    \
-         MINION_CODE={} minion exec {addr} -- uname -a\n\n\
-         Keep the code private: it lets its holder run commands here as uid {uid} until \
+         MINION_CODE={} minion exec {addr} -- whoami\n{shell}\n\
+         Keep the code private: it lets its holder run commands here as {who} until \
          this agent stops.\n",
         keys.code().encode(),
     );
-}
-
-async fn shutdown_signal() -> Result<()> {
-    let mut int = signal(SignalKind::interrupt())?;
-    let mut term = signal(SignalKind::terminate())?;
-    // Closing the terminal stops the agent, unless it was started with nohup.
-    let mut hup = if hangup_ignored() { None } else { Some(signal(SignalKind::hangup())?) };
-    tokio::select! {
-        _ = int.recv() => {}
-        _ = term.recv() => {}
-        _ = async { hup.as_mut().unwrap().recv().await }, if hup.is_some() => {}
-    }
-    Ok(())
-}
-
-fn hangup_ignored() -> bool {
-    // SAFETY: only reads the current SIGHUP action into a valid struct.
-    unsafe {
-        let mut old: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
-    }
 }
 
 // ------------------------------------------------------------------ connections
@@ -167,30 +145,6 @@ async fn send_all(mut w: OwnedWriteHalf, mut tx: Tx, mut out: mpsc::Receiver<ToC
 
 // ------------------------------------------------------------------ commands
 
-/// Kills a command's process group when dropped (e.g. because the agent is stopping),
-/// unless the command ended by itself: then what it left in the background may live on.
-struct Group {
-    pgid: libc::pid_t,
-    armed: bool,
-}
-
-impl Group {
-    fn kill(&self, sig: i32) {
-        if self.pgid > 0 {
-            // SAFETY: kill(2) on the process group created with process_group(0).
-            unsafe { libc::kill(-self.pgid, sig) };
-        }
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        if self.armed {
-            self.kill(libc::SIGKILL);
-        }
-    }
-}
-
 async fn exec(
     cmd: &str,
     timeout_secs: u64,
@@ -200,15 +154,11 @@ async fn exec(
     r: &mut OwnedReadHalf,
     rx: &mut Rx,
 ) -> ToClient {
-    let mut c = Command::new("/bin/sh");
-    c.arg("-c")
-        .arg(cmd)
-        .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
+    let mut c = sys::shell(cmd);
+    c.stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_remove("MINION_CODE")
-        // own process group, so everything it started can be stopped together
-        .process_group(0)
         .kill_on_drop(true);
     if let Some(d) = &cwd {
         c.current_dir(d);
@@ -220,7 +170,7 @@ async fn exec(
     // Held until the command has ended: on a lost connection it must be stopped, not see
     // EOF and act on truncated input.
     let mut input = child.stdin.take();
-    let mut group = Group { pgid: child.id().unwrap_or(0) as libc::pid_t, armed: true };
+    let mut group = Group::new(&child);
     let (exited_tx, exited) = watch::channel(false);
     let r_out = tokio::spawn(pipe(child.stdout.take().unwrap(), Stream::Stdout, out.clone(), exited.clone()));
     let r_err = tokio::spawn(pipe(child.stderr.take().unwrap(), Stream::Stderr, out.clone(), exited));
@@ -240,9 +190,9 @@ async fn exec(
         _ = out.closed() => { lost = Some(anyhow!("cannot send")); None }
     };
     if status.is_none() {
-        status = Some(terminate(&group, &mut child).await);
+        status = Some(group.terminate(&mut child).await);
     }
-    group.armed = false;
+    group.disarm();
     let _ = exited_tx.send(true);
     if let Some(e) = lost {
         // Nobody is left to read the output.
@@ -253,7 +203,7 @@ async fn exec(
     let _ = tokio::join!(r_out, r_err);
     match status.unwrap() {
         Ok(s) => ToClient::Exit {
-            status: ExitStatus { code: s.code(), signal: s.signal(), timed_out },
+            status: ExitStatus { code: s.code(), signal: sys::signal_of(&s), timed_out },
         },
         Err(e) => ToClient::Error { message: format!("wait failed: {e}") },
     }
@@ -284,17 +234,6 @@ async fn receive(r: &mut OwnedReadHalf, rx: &mut Rx, input: &mut Option<ChildStd
     match result {
         Err(e) => e,
         Ok(never) => match never {},
-    }
-}
-
-/// SIGTERM the process group, SIGKILL after 3 s.
-async fn terminate(group: &Group, child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
-    group.kill(libc::SIGTERM);
-    let ended = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-    group.kill(libc::SIGKILL);
-    match ended {
-        Ok(s) => s,
-        Err(_) => child.wait().await,
     }
 }
 

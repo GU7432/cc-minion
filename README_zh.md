@@ -45,6 +45,24 @@ minion exec -t 0 203.0.113.5 -- apt-get -y upgrade     # 不限時間；Claude �
 - `exec` 會串流輸出，並以遠端的結束碼結束（逾時為 124，被訊號 N 終止為 128+N，
   minion 自身錯誤為 255）。預設逾時 600 秒（`-t 0` 表示不設限）。
 
+## Windows 伺服器
+
+agent 也能在 Windows 上執行（`minion.exe`）。若需要系統管理員權限，請從提升權限的終端機
+（「以系統管理員身分執行」）啟動：
+
+```powershell
+.\minion.exe agent
+New-NetFirewallRule -DisplayName minion -Direction Inbound -Protocol TCP -LocalPort 8443 -RemoteAddress 你的IP -Action Allow
+```
+
+- 指令由 Windows PowerShell（`powershell.exe`）執行，而不是 `/bin/sh`；請告訴 Claude 這台
+  伺服器是 Windows。輸出為 UTF-8。結束碼是最後一個失敗程式的結束碼；PowerShell 指令失敗時為 1；
+  或是 `exit N` 指定的值。
+- 使用 `--stdin` 時，資料在 `$input` 中，例如 `--stdin -- '$input | Set-Content C:\app.conf'`。
+- 指令和它啟動的所有程式都在同一個 job object 中；指令被停止時（立即終止：Windows 沒有
+  可用的 SIGTERM）、agent 停止時，甚至 agent 異常結束時，都會整個被終止。
+- 關閉 agent 的視窗就會停止 agent。
+
 ## 停止時會發生什麼事
 
 - **每個指令使用獨立的連線。** `minion exec` 一停止（Ctrl+C、被終止或網路中斷），agent
@@ -79,3 +97,10 @@ cargo build --release --target x86_64-unknown-linux-musl     # 靜態連結，�
 cargo build --release --target aarch64-unknown-linux-musl    # 靜態連結，ARM64
 ```
 純 Rust：只需要 `rustup target add …-musl`。輸出位置：`target/<target>/release/minion`。
+
+Windows 版可在 Linux 上交叉編譯（需要 mingw-w64，例如 `pacman -S mingw-w64-gcc` 或
+`apt install gcc-mingw-w64-x86-64`，以及 `rustup target add x86_64-pc-windows-gnu`）：
+
+```sh
+cargo build --release --target x86_64-pc-windows-gnu         # target/…/release/minion.exe
+```

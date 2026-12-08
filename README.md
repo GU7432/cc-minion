@@ -46,6 +46,25 @@ minion exec -t 0 203.0.113.5 -- apt-get -y upgrade     # no time limit; Claude c
 - `exec` streams output and exits with the remote status (124 timeout, 128+N killed by
   signal N, 255 minion error). Default timeout 600 s (`-t 0` = none).
 
+## Windows servers
+
+The agent also runs on Windows (`minion.exe`). Start it from an elevated terminal
+("Run as administrator") for administrator rights:
+
+```powershell
+.\minion.exe agent
+New-NetFirewallRule -DisplayName minion -Direction Inbound -Protocol TCP -LocalPort 8443 -RemoteAddress YOUR_IP -Action Allow
+```
+
+- Commands run in Windows PowerShell (`powershell.exe`), not `/bin/sh`; tell Claude the
+  server is Windows. Output is UTF-8. The exit status is that of the last failed program,
+  1 if a PowerShell command failed, or what `exit N` gives.
+- With `--stdin`, the data is in `$input`, e.g. `--stdin -- '$input | Set-Content C:\app.conf'`.
+- A command and everything it starts share a job object, which is killed when the command
+  is stopped (immediately: Windows has no SIGTERM for these), when the agent stops, and
+  also when the agent dies abruptly.
+- Closing the agent's window stops it.
+
 ## When something stops
 
 - **Each command has its own connection.** If `minion exec` stops (Ctrl+C, killed, network
@@ -85,3 +104,10 @@ cargo build --release --target x86_64-unknown-linux-musl     # static, any x86_6
 cargo build --release --target aarch64-unknown-linux-musl    # static, ARM64
 ```
 Pure Rust: needs only `rustup target add …-musl`. Output: `target/<target>/release/minion`.
+
+Windows, cross-built from Linux (needs mingw-w64, e.g. `pacman -S mingw-w64-gcc` or
+`apt install gcc-mingw-w64-x86-64`, and `rustup target add x86_64-pc-windows-gnu`):
+
+```sh
+cargo build --release --target x86_64-pc-windows-gnu         # target/…/release/minion.exe
+```

@@ -2,10 +2,14 @@
 //! per command. One binary, nothing resident on Claude's machine, nothing saved:
 //!
 //!   sudo ./minion agent                                 on the server, while needed
+//!                                                       (Windows: from an elevated terminal)
 //!   MINION_CODE=mc3_… minion exec HOST -- COMMAND       on Claude's machine
 
 mod agent;
 mod client;
+#[cfg_attr(unix, path = "sys_unix.rs")]
+#[cfg_attr(windows, path = "sys_windows.rs")]
+mod sys;
 mod wire;
 
 use std::net::SocketAddr;
@@ -49,7 +53,8 @@ enum Cmd {
         /// Stream this process's stdin to the command.
         #[arg(long)]
         stdin: bool,
-        /// The command; words are joined with spaces and run by /bin/sh -c.
+        /// The command; words are joined with spaces and run by /bin/sh -c (by PowerShell
+        /// on a Windows agent).
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },

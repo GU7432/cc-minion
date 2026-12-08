@@ -284,7 +284,7 @@ pub enum Stream {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ToAgent {
-    /// First message: run `cmd` with `/bin/sh -c` (`timeout_secs` 0 = no limit). With
+    /// First message: run `cmd` with `/bin/sh -c`, or PowerShell on Windows (`timeout_secs` 0 = no limit). With
     /// `stdin`, data follows as `Stdin` + `StdinEnd`.
     Exec { cmd: String, timeout_secs: u64, cwd: Option<String>, stdin: bool },
     Stdin { data: String },
