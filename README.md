@@ -76,21 +76,83 @@ minion kill 203.0.113.5 3
 
 ## As MCP tools
 
-`minion mcp` is an [MCP](https://modelcontextprotocol.io) server: AI tools start it and
-get the tools `minion_exec`, `minion_logs`, `minion_ps` and `minion_kill`, without a shell.
-`minion_exec` waits up to `wait_secs` (60) for the command; a longer one keeps running as a
-job that `minion_logs` follows. Output comes as plain text (no colours or progress bar
-redraws), at most 32 KiB per call.
+`minion mcp` is an [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server:
+AI tools such as Claude Code and Antigravity (agy) get the tools `minion_exec`,
+`minion_logs`, `minion_ps` and `minion_kill`, and use them without a shell.
 
-```sh
-read -rs MINION_CODE && export MINION_CODE        # as above; the server inherits it
-claude mcp add minion -- minion mcp --host 203.0.113.5
-claude                                             # /mcp shows the server and its tools
+### How it works
+
+```
+ your machine                                                  server
+┌────────────────────────────────────────────────┐            ┌──────────────┐
+│ Claude Code / agy                              │            │              │
+│   │ ① stdin/stdout pipes: JSON-RPC, one        │            │              │
+│   │   message per line                         │ ② encrypted│              │
+│   ▼                                            │    TCP     │              │
+│ minion mcp (started by the AI tool) ───────────┼───────────►│ minion agent │
+└────────────────────────────────────────────────┘ one        └──────────────┘
+                                                   connection
+                                                   per call
 ```
 
-Other tools take the same command in their MCP settings, e.g. JSON:
-`"minion": { "command": "/path/to/minion", "args": ["mcp", "--host", "203.0.113.5"] }`.
-Putting `MINION_CODE` in such settings (`env`, or `claude mcp add -e`) writes it to a file.
+- **You don't start `minion mcp`.** The AI tool runs it as a child process when it starts
+  (it listens on no port) and it exits when the tool closes its stdin. Only `minion agent`
+  on the server has to be running.
+- ① The tool sends `initialize` (the server answers with usage notes for the model),
+  `tools/list` (the four tools and their parameters), then a `tools/call` per use, e.g.
+  `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"minion_exec","arguments":{"command":"uptime"}}}`;
+  the answer carries the result as text.
+- ② Each call dials the agent like `minion exec` does, with `MINION_CODE` from the
+  environment `minion mcp` was started with.
+- `minion_exec` starts the command as a detached job and waits up to `wait_secs` (60) for
+  it. A longer command keeps running; the result says which job and `since` to pass to
+  `minion_logs`, so no call runs into the tool's time limit. With `stdin` (e.g. to write a
+  file), the call waits for the command to end.
+- Output comes as plain text (no colours or progress bar redraws), at most 32 KiB per
+  call, with directions for reading the rest. People can follow the same jobs with
+  `minion watch`.
+
+### Setup
+
+Put `minion` on the `PATH` first, e.g. `cp target/release/minion ~/.local/bin/`. `--host`
+names the agent used when a call names none.
+
+**Claude Code** (once; `-s user` for every directory instead of just this one):
+
+```sh
+claude mcp add minion -- minion mcp --host 203.0.113.5
+```
+
+Then, each time (Claude Code passes its environment on to the server):
+
+```sh
+read -rs MINION_CODE && export MINION_CODE        # paste the agent's code
+claude                                             # /mcp shows minion as connected
+```
+
+**Antigravity (agy)**: in the agent panel, … → MCP Servers → Manage MCP Servers → View raw
+config (usually `~/.gemini/antigravity/mcp_config.json`), add:
+
+```json
+{
+  "mcpServers": {
+    "minion": {
+      "command": "/home/you/.local/bin/minion",
+      "args": ["mcp", "--host", "203.0.113.5"]
+    }
+  }
+}
+```
+
+Started from a desktop icon, agy doesn't see a `MINION_CODE` exported in a terminal: start
+it from that terminal (`agy`), or add `"env": {"MINION_CODE": "mc3_…"}` to the entry.
+
+Other MCP clients take the same command and arguments.
+
+- `minion mcp` reads the code when it starts: after the agent restarts (new code),
+  export the new one and restart the AI tool.
+- A code in a settings file (`"env"`, or `claude mcp add -e`) is saved there; it is
+  useless once its agent stops, but treat the file like a password until then.
 
 ## Windows servers
 

@@ -74,20 +74,79 @@ minion kill 203.0.113.5 3
 
 ## 作為 MCP 工具
 
-`minion mcp` 是一個 [MCP](https://modelcontextprotocol.io) server：AI 工具啟動它之後，
-就能直接使用 `minion_exec`、`minion_logs`、`minion_ps`、`minion_kill` 這幾個工具，不必經過
-shell。`minion_exec` 最多等待 `wait_secs`（60 秒）讓指令結束；更久的指令會以 job 的形式
-繼續執行，再用 `minion_logs` 追蹤。輸出是純文字（去除顏色碼與進度條重繪），每次最多 32 KiB。
+`minion mcp` 是一個 [MCP](https://modelcontextprotocol.io)（Model Context Protocol）server：
+Claude Code、Antigravity（agy）等 AI 工具可以藉此取得 `minion_exec`、`minion_logs`、
+`minion_ps`、`minion_kill` 這幾個工具，不必經過 shell 就能使用。
 
-```sh
-read -rs MINION_CODE && export MINION_CODE        # 同上；server 會繼承這個環境變數
-claude mcp add minion -- minion mcp --host 203.0.113.5
-claude                                             # 用 /mcp 查看 server 與工具
+### 運作原理
+
+```
+ 你的機器                                                       伺服器
+┌────────────────────────────────────────────────┐            ┌──────────────┐
+│ Claude Code / agy                              │            │              │
+│   │ ① stdin/stdout 管線：JSON-RPC，            │            │              │
+│   │   一行一則訊息                             │ ② 加密 TCP │              │
+│   ▼                                            │            │              │
+│ minion mcp（由 AI 工具啟動）───────────────────┼───────────►│ minion agent │
+└────────────────────────────────────────────────┘ 每次呼叫   └──────────────┘
+                                                   一條連線
 ```
 
-其他工具在 MCP 設定中填入相同的指令即可，例如 JSON：
-`"minion": { "command": "/path/to/minion", "args": ["mcp", "--host", "203.0.113.5"] }`。
-若把 `MINION_CODE` 寫進這類設定（`env`，或 `claude mcp add -e`），它就會被存進檔案。
+- **不需要自己啟動 `minion mcp`。** AI 工具啟動時會把它當成子行程執行（它不聽任何網路埠），
+  AI 工具關閉它的 stdin 時它就會結束。需要一直開著的只有伺服器上的 `minion agent`。
+- ① AI 工具先送 `initialize`（server 回傳給模型看的使用說明）、`tools/list`（四個工具和
+  它們的參數），之後每使用一次就送一則 `tools/call`，例如
+  `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"minion_exec","arguments":{"command":"uptime"}}}`，
+  回覆中以文字帶回結果。
+- ② 每次呼叫都像 `minion exec` 一樣連到 agent，使用的是 `minion mcp` 啟動時環境中的
+  `MINION_CODE`。
+- `minion_exec` 會以 detached job 啟動指令，最多等待 `wait_secs`（60 秒）。更久的指令會
+  繼續執行，結果會說明是哪個 job，以及下次傳給 `minion_logs` 的 `since`，所以每次呼叫都不會
+  撞到工具的時間上限。有 `stdin`（例如寫檔）時，則會等到指令結束。
+- 輸出是純文字（去除顏色碼與進度條重繪），每次最多 32 KiB，並說明如何讀取其餘部分。
+  人也可以用 `minion watch` 同時觀看這些 job。
+
+### 設定
+
+先把 `minion` 放進 `PATH`，例如 `cp target/release/minion ~/.local/bin/`。`--host` 指定
+呼叫沒有指名時使用的 agent。
+
+**Claude Code**（只需一次；加 `-s user` 則在所有目錄都能用，而不只是目前這個）：
+
+```sh
+claude mcp add minion -- minion mcp --host 203.0.113.5
+```
+
+之後每次使用時（Claude Code 會把自己的環境變數傳給 server）：
+
+```sh
+read -rs MINION_CODE && export MINION_CODE        # 貼上 agent 的 code
+claude                                             # 用 /mcp 確認 minion 為 connected
+```
+
+**Antigravity（agy）**：在 Agent 面板的「…」→ MCP Servers → Manage MCP Servers →
+View raw config（通常是 `~/.gemini/antigravity/mcp_config.json`）加入：
+
+```json
+{
+  "mcpServers": {
+    "minion": {
+      "command": "/home/you/.local/bin/minion",
+      "args": ["mcp", "--host", "203.0.113.5"]
+    }
+  }
+}
+```
+
+從桌面圖示啟動的 agy 看不到在終端機 export 的 `MINION_CODE`：請從那個終端機啟動它
+（`agy`），或在這一項加上 `"env": {"MINION_CODE": "mc3_…"}`。
+
+其他 MCP client 填入相同的指令與參數即可。
+
+- `minion mcp` 在啟動時讀取 code：agent 重新啟動（code 改變）後，請 export 新的 code 並重新
+  啟動 AI 工具。
+- 寫在設定檔中的 code（`"env"`，或 `claude mcp add -e`）會被存在那個檔案裡；agent 停止後就
+  失效，但在那之前請像保管密碼一樣保管這個檔案。
 
 ## Windows 伺服器
 
